@@ -29,7 +29,7 @@ buildGoModule (finalAttrs: {
 
   # Refreshed by `just vendor-hash` whenever go.mod or go.sum change
   # (docs/conventions.md, Renovate).
-  vendorHash = "sha256-FU2U1jORWOLhNnDV4WoFXiHElrl9OOwHNvReApFHQMA=";
+  vendorHash = "sha256-lkzbdpt7vXvXptp/lD0URCDR/KhcT/kScHgqMO0qk9g=";
 
   nativeBuildInputs = [ just ];
 
