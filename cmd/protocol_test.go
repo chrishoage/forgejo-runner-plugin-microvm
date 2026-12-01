@@ -127,11 +127,12 @@ var workflowChecks = map[string]func(t *testing.T, log, image string){
 		}
 	},
 	// The runner fetched the actions from the job's repository, not from
-	// the work directory, and ran the JavaScript one on the image's node.
+	// the work directory, and ran the JavaScript one on the image's node:
+	// the major its container image's tag names, which Renovate moves.
 	"actions": func(t *testing.T, log, _ string) {
 		for _, want := range []*regexp.Regexp{
 			regexp.MustCompile(`git clone 'http://127\.0\.0\.1:\d+/` + repoOwner + `/actions'`),
-			regexp.MustCompile(`js action: hello, microvm, from node v24\.`),
+			regexp.MustCompile(`js action: hello, microvm, from node v` + nodeMajor(t, filepath.Join(workflows, "actions.yml"), "actions") + `\.`),
 			regexp.MustCompile(`composite action: hello, microvm`),
 			regexp.MustCompile(`js action post: the state came back`),
 		} {
@@ -154,6 +155,37 @@ var workflowChecks = map[string]func(t *testing.T, log, image string){
 // labels lacks, sorted.
 func unmappedLabels(t *testing.T, file string, labels map[string]string) []string {
 	t.Helper()
+	var other []string
+	for _, job := range readWorkflow(t, file).Jobs {
+		for _, label := range job.RunsOn() {
+			if _, ok := labels[label]; !ok && !slices.Contains(other, label) {
+				other = append(other, label)
+			}
+		}
+	}
+	slices.Sort(other)
+	return other
+}
+
+// nodeMajor returns the Node major that the tag of the workflow job's
+// container image names, such as 26 for node:26-alpine@sha256:….
+func nodeMajor(t *testing.T, file, job string) string {
+	t.Helper()
+	j := readWorkflow(t, file).GetJob(job)
+	if j == nil || j.Container() == nil {
+		t.Fatalf("%s: job %s has no container image", file, job)
+	}
+	image := j.Container().Image
+	m := regexp.MustCompile(`:(\d+)[^:@/]*(@|$)`).FindStringSubmatch(image)
+	if m == nil {
+		t.Fatalf("%s: job %s's image %s has no Node major in its tag", file, job, image)
+	}
+	return m[1]
+}
+
+// readWorkflow parses the workflow file.
+func readWorkflow(t *testing.T, file string) *model.Workflow {
+	t.Helper()
 	f, err := os.Open(file)
 	if err != nil {
 		t.Fatal(err)
@@ -163,16 +195,7 @@ func unmappedLabels(t *testing.T, file string, labels map[string]string) []strin
 	if err != nil {
 		t.Fatalf("%s: %v", file, err)
 	}
-	var other []string
-	for _, job := range wf.Jobs {
-		for _, label := range job.RunsOn() {
-			if _, ok := labels[label]; !ok && !slices.Contains(other, label) {
-				other = append(other, label)
-			}
-		}
-	}
-	slices.Sort(other)
-	return other
+	return wf
 }
 
 // TestProfileWorkflow runs a workflow whose label names the big profile:

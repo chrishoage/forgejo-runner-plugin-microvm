@@ -20,7 +20,7 @@ jobs:
     # A JavaScript action needs node in the VM; e2e/image stays the small
     # alpine the other workflows boot. Renovate updates the tag and digest.
     container:
-      image: docker.io/library/node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+      image: docker.io/library/node:26-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
     steps:
       - run: echo "hello from runner-microvm e2e"
       - name: a JavaScript action, on the image's node
