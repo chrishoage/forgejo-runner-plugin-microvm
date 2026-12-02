@@ -131,6 +131,36 @@ type Profile struct {
 	// ForcePull looks the job's tag up in the registry at every Start,
 	// even when the image cache holds it (IMG-6). False by default.
 	ForcePull bool
+	// ContainerCommand says what the job's container's VM runs beside the
+	// steps: nothing, the built-in value, or its image's command.
+	// Services always run their image's command.
+	ContainerCommand ContainerCommand
+}
+
+// ContainerCommand is a profile's container_command: whether the job's
+// container's VM runs its image's command, as a service's VM does. Its zero
+// value is the built-in value, none.
+type ContainerCommand int
+
+const (
+	// ContainerCommandNone runs nothing beside the steps, as the Docker
+	// backend's job container, whose command it replaces.
+	ContainerCommandNone ContainerCommand = iota
+	// ContainerCommandImage runs the image's ENTRYPOINT followed by its
+	// CMD, by a service's rules, health check included.
+	ContainerCommandImage
+)
+
+// containerCommands are container_command's values, by the ContainerCommand
+// each names.
+var containerCommands = []string{ContainerCommandNone: "none", ContainerCommandImage: "image"}
+
+// String is c as the config file writes it.
+func (c ContainerCommand) String() string {
+	if c < 0 || int(c) >= len(containerCommands) {
+		return fmt.Sprintf("ContainerCommand(%d)", int(c))
+	}
+	return containerCommands[c]
 }
 
 // The profile keys' built-in values (#1, Configuration and profiles).
@@ -485,9 +515,9 @@ func (d *decoder) top(c *Config, root *yaml.Node) {
 		case "lib_dir":
 			ok = d.absPath(p, &c.LibDir)
 		case "libkrun_log_level":
-			ok = d.oneOf(p, libkrunLogLevels, &c.LibkrunLogLevel)
+			ok = d.oneOf(p, "", libkrunLogLevels, &c.LibkrunLogLevel)
 		case "log_level":
-			ok = d.oneOf(p, logLevels, &c.LogLevel)
+			ok = d.oneOf(p, "", logLevels, &c.LogLevel)
 		case "keep_job_logs":
 			c.KeepJobLogs, ok = d.boolean(p, "")
 		case "profiles":
@@ -575,6 +605,13 @@ func (d *decoder) profile(name string, m *yaml.Node, prof *Profile, memLine *int
 		case "force_pull":
 			b, valid := d.boolean(kp, scope)
 			prof.ForcePull, ok = b, ok && valid
+		case "container_command":
+			var v string
+			if d.oneOf(kp, scope, containerCommands, &v) {
+				prof.ContainerCommand = ContainerCommand(slices.Index(containerCommands, v))
+			} else {
+				ok = false
+			}
 		default:
 			d.errorf(kp.key.Line, scope, kp.key.Value, "unknown key")
 			ok = false
@@ -788,15 +825,15 @@ func (d *decoder) absPath(p pair, dst *string) bool {
 	return true
 }
 
-// oneOf sets *dst to p's value, which must be one of values.
-func (d *decoder) oneOf(p pair, values []string, dst *string) bool {
-	s, ok := d.str(p, "")
+// oneOf sets *dst to p's value, in scope, which must be one of values.
+func (d *decoder) oneOf(p pair, scope string, values []string, dst *string) bool {
+	s, ok := d.str(p, scope)
 	if !ok {
 		return false
 	}
 	if !slices.Contains(values, s) {
 		last := len(values) - 1
-		d.errorf(p.key.Line, "", p.key.Value, "must be %s or %s, not %q", strings.Join(values[:last], ", "), values[last], s)
+		d.errorf(p.key.Line, scope, p.key.Value, "must be %s or %s, not %q", strings.Join(values[:last], ", "), values[last], s)
 		return false
 	}
 	*dst = s

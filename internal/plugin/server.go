@@ -452,7 +452,7 @@ func (s *Server) Create(ctx context.Context, req *pluginv1alpha.CreateRequest) (
 		"services", servicesAttr(services), "profile", j.profileName,
 		"environment_timeout", timeout,
 		"cpus", j.profile.CPUs, "memory_mib", j.profile.MemoryMiB, "scratch_gib", j.profile.ScratchGiB,
-		"scratch_paths", j.profile.ScratchPaths, "mounts", mountsAttr(j.profile.Mounts), "disks", disksAttr(j.profile.Disks), "force_pull", j.profile.ForcePull)
+		"scratch_paths", j.profile.ScratchPaths, "mounts", mountsAttr(j.profile.Mounts), "disks", disksAttr(j.profile.Disks), "force_pull", j.profile.ForcePull, "container_command", j.profile.ContainerCommand.String())
 	return &pluginv1alpha.CreateResponse{
 		EnvironmentId:       j.id,
 		RootPath:            rootPath,

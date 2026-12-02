@@ -91,6 +91,9 @@ type fakeCache struct {
 	// commandless are the references whose image has neither an
 	// Entrypoint nor a Cmd; every other image has both.
 	commandless map[string]bool
+	// emptyProgram are the references whose image's Entrypoint starts
+	// with an empty program name.
+	emptyProgram map[string]bool
 	// healthchecks are the HEALTHCHECKs of images, by their references;
 	// every other image has none.
 	healthchecks map[string]*imagecache.Healthcheck
@@ -159,6 +162,9 @@ func (c *fakeCache) Acquire(ctx context.Context, req imagecache.Request) (imagec
 	}
 	if c.commandless[req.Ref] {
 		img.Entrypoint, img.Cmd = nil, nil
+	}
+	if c.emptyProgram[req.Ref] {
+		img.Entrypoint = []string{""}
 	}
 	img.Healthcheck = c.healthchecks[req.Ref]
 	return img, nil
