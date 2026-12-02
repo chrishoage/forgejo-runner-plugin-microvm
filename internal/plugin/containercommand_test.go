@@ -19,6 +19,7 @@ import (
 	"github.com/chrishoage/forgejo-runner-plugin-microvm/internal/config"
 	pluginv1alpha "github.com/chrishoage/forgejo-runner-plugin-microvm/internal/gen/plugin/v1alpha"
 	agentv1 "github.com/chrishoage/forgejo-runner-plugin-microvm/internal/gen/runnermicrovm/agent/v1"
+	jobv1 "github.com/chrishoage/forgejo-runner-plugin-microvm/internal/gen/runnermicrovm/job/v1"
 	"github.com/chrishoage/forgejo-runner-plugin-microvm/internal/imagecache"
 )
 
@@ -290,5 +291,75 @@ func TestStartFailsOnAnUnhealthyContainer(t *testing.T) {
 	}
 	if slices.ContainsFunc(r.remaining(), func(l string) bool { return strings.Contains(l, "started in") }) {
 		t.Error("the failed Start said it started")
+	}
+}
+
+// stoppingAgent is the agent of a VM whose command has exited, flushing
+// before it exits: it answers Ping, and refuses Exec, CopyIn and CopyOut
+// with Unavailable, as the agent does then, after sending on entered.
+type stoppingAgent struct {
+	fakeAgent
+	entered chan struct{}
+}
+
+func (a *stoppingAgent) refuse() error {
+	a.entered <- struct{}{}
+	return status.Error(codes.Unavailable, "the VM's command exited; the agent is stopping")
+}
+
+func (a *stoppingAgent) Exec(*agentv1.ExecRequest, agentv1.AgentService_ExecServer) error {
+	return a.refuse()
+}
+
+func (a *stoppingAgent) CopyIn(agentv1.AgentService_CopyInServer) error { return a.refuse() }
+
+func (a *stoppingAgent) CopyOut(*agentv1.CopyOutRequest, agentv1.AgentService_CopyOutServer) error {
+	return a.refuse()
+}
+
+// An Exec, CopyIn or CopyOut that the job's container's agent refuses
+// because the VM's command exited, while the agent still answers Ping as
+// it flushes, fails as any call on a job whose container exited does: with
+// FailedPrecondition, the VM's exit code and its console tail, once the
+// job process reports the exit. Until then the call waits, and one whose
+// VM is not reported exited within the lost agent grace fails naming the
+// VM, never with the agent's Unavailable.
+func TestCallRefusedAsTheContainersCommandExited(t *testing.T) {
+	t.Parallel()
+	dest := "/var/run/act/"
+	calls := map[string]func(c pluginv1alpha.BackendPluginClient, id string) error{
+		"Exec": func(c pluginv1alpha.BackendPluginClient, id string) error {
+			_, err := execAll(t, c, &pluginv1alpha.ExecRequest{EnvironmentId: id, Command: []string{"true"}})
+			return err
+		},
+		"CopyIn": func(c pluginv1alpha.BackendPluginClient, id string) error {
+			return copyInAll(t, c, &pluginv1alpha.CopyInChunk{EnvironmentId: &id, DestPath: &dest, Data: []byte("ok")})
+		},
+		"CopyOut": func(c pluginv1alpha.BackendPluginClient, id string) error {
+			_, err := copyOutAll(t, c, id, "/x")
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name+" then the exit", func(t *testing.T) {
+			t.Parallel()
+			agent := &stoppingAgent{entered: make(chan struct{}, 1)}
+			launcher := &fakeLauncher{agent: agent}
+			c, id := startedWith(t, launcher, time.Hour)
+			done := make(chan error, 1)
+			go func() { done <- call(c, id) }()
+			within(t, agent.entered, name+" reaching the agent")
+			launcher.report(t, id, &jobv1.Event{Event: &jobv1.Event_VmExited{VmExited: &jobv1.VMExited{
+				ExitCode: 0, ConsoleTail: "daemon: idle, exiting\n",
+			}}})
+			wantGone(t, name, within(t, done, name), "VM job exited (0)\nconsole:\ndaemon: idle, exiting")
+		})
+		t.Run(name+" and no exit", func(t *testing.T) {
+			t.Parallel()
+			agent := &stoppingAgent{entered: make(chan struct{}, 1)}
+			c, id := startedWith(t, &fakeLauncher{agent: agent}, 100*time.Millisecond)
+			wantGone(t, name, call(c, id),
+				"VM job: the connection to its agent broke, and the VM has not exited: the VM's command exited; the agent is stopping")
+		})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -57,6 +58,9 @@ type serviceStart struct {
 	tried, stopped bool
 	running        *service
 	err            error
+	// started is running once StartService has started it, for a reader
+	// that must not wait for mu.
+	started atomic.Pointer[service]
 	// health is the running service's health; endHealth ends its checks.
 	health    *health
 	endHealth func()
@@ -88,6 +92,7 @@ func (st *serviceStart) start(ctx context.Context, env secret.Env) error {
 	if st.err != nil {
 		return status.Error(codes.FailedPrecondition, st.err.Error())
 	}
+	st.started.Store(st.running)
 	st.log.Info("service started", "argv0", st.running.argv0)
 	st.health = newHealth(st.check, st.running.started)
 	if st.check != nil {
@@ -132,6 +137,25 @@ func (st *serviceStart) result() (*service, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.running, st.err
+}
+
+// commandExited reports whether the service StartService started has
+// exited, without waiting for a StartService in progress. A nil st has
+// none.
+func (st *serviceStart) commandExited() bool {
+	if st == nil {
+		return false
+	}
+	running := st.started.Load()
+	if running == nil {
+		return false
+	}
+	select {
+	case <-running.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // stop stops any later StartService from starting the service, and returns
