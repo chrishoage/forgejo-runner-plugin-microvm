@@ -467,6 +467,8 @@ profiles:
     cpus: 8
     force_pull: true
   cached: {force_pull: false}
+  daemon: {container_command: image}
+  plain: {container_command: none}
   empty:
   braces: {}
   max:
@@ -479,10 +481,16 @@ profiles:
 	if !reflect.DeepEqual(b, Profile{CPUs: 2, MemoryMiB: 1024, ScratchGiB: 10}) {
 		t.Errorf("BuiltinProfile = %+v, want 2 CPUs, 1024 MiB, 10 GiB", b)
 	}
+	// An absent container_command is none.
+	if b.ContainerCommand != ContainerCommandNone || b.ContainerCommand.String() != "none" || ContainerCommandImage.String() != "image" {
+		t.Errorf("the built-in container_command is %v, want none; image is %v", b.ContainerCommand, ContainerCommandImage)
+	}
 	want := Profiles{
 		"default": {CPUs: 4, MemoryMiB: 4096, ScratchGiB: 40},
 		"fast":    {CPUs: 8, MemoryMiB: 1024, ScratchGiB: 10, ForcePull: true},
 		"cached":  b,
+		"daemon":  {CPUs: 2, MemoryMiB: 1024, ScratchGiB: 10, ContainerCommand: ContainerCommandImage},
+		"plain":   b,
 		"empty":   b,
 		"braces":  b,
 		"max":     {CPUs: 255, MemoryMiB: 4294967295, ScratchGiB: 8589934591},
@@ -619,6 +627,12 @@ func TestInvalidProfileValuesFail(t *testing.T) {
 		{"force_pull: 1", `force_pull: must be true or false, not "1"`},
 		{"force_pull: [true]", `force_pull: must be true or false`},
 		{"force_pull:", `force_pull: has no value`},
+		{"container_command: always", `container_command: must be none or image, not "always"`},
+		{"container_command: Image", `container_command: must be none or image, not "Image"`},
+		{`container_command: ""`, `container_command: must be none or image, not ""`},
+		{"container_command: [sh, -c, dockerd]", `container_command: must be a string`},
+		{"container_command: true", `container_command: must be a string`},
+		{"container_command:", `container_command: has no value`},
 	} {
 		path, msg := loadErr(t, "profiles:\n  ok: {}\n  big:\n    "+tc.value+"\n")
 		wantErr(t, path, msg, `line 4: profile "big": `+tc.want)

@@ -101,14 +101,14 @@ A microVM of a job, booted fresh from its image and discarded at Remove. A job h
 _Avoid_: sandbox, container (except in "the job's container"), guest (except for what runs inside it)
 
 **Job's container**:
-The VM a job's steps run in, booted from the job's image; always the first VM in the job spec, index 0. Each service is another VM of the same job, on the same job network.
+The VM a job's steps run in, booted from the job's image; always the first VM in the job spec, index 0. When its profile's `container_command` is `image`, an experimental key, it also runs its image's command beside the steps, as a service's VM does, and its image's health check gates Start. Each service is another VM of the same job, on the same job network.
 
 **Service**:
 One entry of a workflow's `services:`, run as a VM of its job, on the job network, with the shape of the job's profile.
 _Avoid_: sidecar, service container (except when quoting the workflow)
 
 **Health check**:
-A service's image's `HEALTHCHECK`, run by its VM's agent on Docker's timing until the service is healthy or unhealthy. Start waits for every service's to pass.
+A service's image's `HEALTHCHECK`, run by its VM's agent on Docker's timing until the service is healthy or unhealthy; and the job's container's, when it runs its image's command. Start waits for every one to pass.
 _Avoid_: probe, readiness probe, liveness check
 
 **Agent**:
@@ -119,7 +119,7 @@ _Avoid_: guest daemon, init
 The plugin's own protocol between the plugin and the agent.
 
 **Boot config**:
-What the plugin tells a VM's agent at boot: how to build the VM's root, its mounts, disks and network, the image's defaults for Exec, and, for a service, the command to run. Never the service's environment, which the agent protocol carries.
+What the plugin tells a VM's agent at boot: how to build the VM's root, its mounts, disks and network, the image's defaults for Exec, and, for a service or a job's container that runs its image's command, the command to run. Never the service's environment, which the agent protocol carries.
 _Avoid_: agent config
 
 **Scratch disk**:

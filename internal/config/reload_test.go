@@ -142,6 +142,8 @@ func TestFailedReload(t *testing.T) {
 		{"YAML error", "profiles:\n  big: {cpus: 3\n", "yaml: line 1: did not find expected ',' or '}'"},
 		{"unknown key", "profiles:\n  big:\n    cpus: 5\n    gpus: 1\n", `line 4: profile "big": gpus: unknown key`},
 		{"invalid value", "profiles:\n  big:\n    cpus: 0\n", `line 3: profile "big": cpus: must be from 1 to 255, not 0`},
+		{"invalid container_command", "profiles:\n  big:\n    container_command: always\n", `line 3: profile "big": container_command: must be none or image, not "always"`},
+		{"container_command list", "profiles:\n  big:\n    container_command: [dockerd]\n", `line 3: profile "big": container_command: must be a string`},
 		{"invalid plugin-level value", "state_dir: rel\nprofiles:\n  big: {cpus: 5}\n", `line 1: state_dir: must be an absolute path, not "rel"`},
 		{"missing named file", "", "open @PATH@: no such file or directory"},
 	} {

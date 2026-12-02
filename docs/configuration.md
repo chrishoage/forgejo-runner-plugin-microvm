@@ -103,9 +103,17 @@ Reloaded on `SIGHUP`. A key left out takes its built-in value. A job's services 
 | `mounts` | `[]` | Host directories shared into the job's container; each read-only one into each service too, never a read-write one | a list of entries (below); each source an existing directory |
 | `disks` | `[]` | Host files attached to the job's container as block devices, each mounted at its target; each read-only one to each service too, never a read-write one | a list of entries (below); each source an existing regular file |
 | `force_pull` | `false` | `true` looks each image's tag up in the registry on every Start, a service's too, even when the image cache holds it; a registry error then fails the Start | a boolean (see [General rules](#general-rules)) |
+| `container_command` | `none` | What the job's container's VM runs beside the steps: `none`, nothing; `image`, its image's command, its `ENTRYPOINT` followed by its `CMD`, the way a service's VM runs its own (below). Services always run their image's command, whatever this says. **Experimental:** to be removed (below). | `none` or `image` |
 
 - **`0` is invalid for `cpus`, `memory_mib` and `scratch_gib`:** leave the key out to get the built-in value.
 - **The upper limits are only the ones past which the VM can't work:** 255 vCPUs and `memory_mib` within a 32-bit count, libkrun's own fields, and a scratch size whose byte count fits a signed 64-bit integer. There is no minimum memory: a VM too small to boot fails Start with its console.
+- **`container_command` is experimental, a stopgap that will be removed.** A workflow can already say what its job's container runs, with `entrypoint` and `init` under `jobs.<job_id>.container`, but forgejo-runner's plugin protocol doesn't yet pass those keys to a plugin. Once it does, the workflow's own keys become the way to run a command in the job's container, and this key goes away. Until then, a profile that sets it accepts that its behaviour may change between releases and that it may be removed with no deprecation period beyond what the changelog states.
+- **`container_command: image` lets the job's image run a daemon the steps use, which the image itself starts and health-checks;** the plugin knows nothing of what runs. With `none`, as under forgejo-runner's Docker backend, the job's container runs no command of its image's, since most job images' commands, such as a shell or `node`, exit at once. Under `image`:
+  - the command runs as a service's does: as the image's `USER`, in its `WORKDIR`, with the image's environment only, its output in the VM's console, kept with the job logs on the host;
+  - the image's `HEALTHCHECK`, if it has one, gates Start as a service's does, so the first step runs once it passes, and an unhealthy check fails Start with its output;
+  - an image with neither an `ENTRYPOINT` nor a `CMD` fails Start, naming the image;
+  - any exit of the command, 0 included, stops the VM and fails the job at its next step, so an image whose entrypoint starts a daemon in the background must keep a process in the foreground;
+  - it applies to whatever image the job's container has, a workflow's own `container:` image included.
 - **At most 3 mounts plus disks in one profile,** on x86_64, the only supported architecture: libkrun gives a VM 11 device interrupt lines, and every VM already uses 8. More stops startup at the later of the `mounts` and `disks` keys.
 
 ### Guest paths

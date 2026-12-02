@@ -324,6 +324,9 @@ type jobVM struct {
 	ref string
 	// service is the service the VM runs, nil for the job's container.
 	service *service
+	// command says the VM runs its image's command: a service's VM
+	// always, the job's container's under its profile's container_command.
+	command bool
 	// img is its image, once acquired.
 	img imagecache.Image
 }
@@ -331,10 +334,10 @@ type jobVM struct {
 // vms returns j's VMs, in the job spec's order: the job's container, then
 // each service as the runner listed it.
 func (j *job) vms() []*jobVM {
-	vms := []*jobVM{{index: 0, name: j.hostname, hostname: j.hostname, ref: j.image}}
+	vms := []*jobVM{{index: 0, name: j.hostname, hostname: j.hostname, ref: j.image, command: j.profile.ContainerCommand == config.ContainerCommandImage}}
 	for i := range j.services {
 		svc := &j.services[i]
-		vms = append(vms, &jobVM{index: i + 1, name: svc.name, hostname: svc.hostname, ref: svc.image, service: svc})
+		vms = append(vms, &jobVM{index: i + 1, name: svc.name, hostname: svc.hostname, ref: svc.image, service: svc, command: true})
 	}
 	return vms
 }
@@ -346,6 +349,15 @@ func (j *job) vmName(index int) string {
 		return j.services[index-1].name
 	}
 	return j.hostname
+}
+
+// runner names what runs vm's command, in a message: the service, or the
+// job's container.
+func (vm *jobVM) runner() string {
+	if vm.service == nil {
+		return "the job's container"
+	}
+	return "the service"
 }
 
 // what names vm in a message's cause: nothing for the job's container,
@@ -455,10 +467,11 @@ func (s *Server) vmRuntimeDir(id string, index int) string {
 // acquireImages acquires the image of every VM of j at once, before the
 // wait for admission, so a bad reference or a registry error fails at once;
 // the image cache's plugin-wide limit bounds their pulls together. It sends
-// each image's progress line as it is ready. A service's image with no
-// command, neither an Entrypoint nor a Cmd, fails it too. The first failure
-// cancels the other Acquires, and is returned once every one has returned,
-// naming its service.
+// each image's progress line as it is ready. The image of a VM that runs its
+// command, a service's or, under container_command image, the job's
+// container's, fails it too when it has none, neither an Entrypoint nor a
+// Cmd. The first failure cancels the other Acquires, and is returned once
+// every one has returned, naming its service.
 func (s *Server) acquireImages(ctx context.Context, j *job, vms []*jobVM, p *progress) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -473,8 +486,8 @@ func (s *Server) acquireImages(ctx context.Context, j *job, vms []*jobVM, p *pro
 		go func() {
 			begin := time.Now()
 			img, err := s.cfg.Cache.Acquire(ctx, imagecache.Request{Job: j.id, VM: vm.index, Ref: vm.ref, ForcePull: j.profile.ForcePull})
-			if err == nil && vm.service != nil {
-				err = checkCommand(img)
+			if err == nil && vm.command {
+				err = checkCommand(img, vm.runner())
 			}
 			results <- acquired{vm, img, time.Since(begin), err}
 		}()
@@ -502,15 +515,17 @@ func (s *Server) acquireImages(ctx context.Context, j *job, vms []*jobVM, p *pro
 	return first
 }
 
-// checkCommand fails unless img has a command a service can run: its
-// Entrypoint followed by its Cmd, with a program to start. The plugin
-// protocol passes a service no command of its own, and forgejo-runner's
-// Docker backend fails such a service too.
-func checkCommand(img imagecache.Image) error {
+// checkCommand fails unless img has a command its VM can run, which who
+// names: its Entrypoint followed by its Cmd, with a program to start. The
+// plugin protocol passes a service no command of its own, and
+// forgejo-runner's Docker backend fails such a service too; under
+// container_command image, the operator asked for the image's command, and
+// running nothing would hide a misconfigured label.
+func checkCommand(img imagecache.Image, who string) error {
 	argv := serviceArgv(img)
 	switch {
 	case len(argv) == 0:
-		return errors.New("it has neither an Entrypoint nor a Cmd, so the service has no command to run")
+		return fmt.Errorf("it has neither an Entrypoint nor a Cmd, so %s has no command to run", who)
 	case argv[0] == "":
 		return errors.New("its command, its Entrypoint followed by its Cmd, starts with an empty program name")
 	}
@@ -552,9 +567,10 @@ func serviceArgv(img imagecache.Image) []string {
 // job's container has them under: it may need the same read-only data as
 // the steps, and keeping every read-write entry on the job's container
 // alone keeps a read-write disk off two VMs and only that VM writing the
-// job's storage. A service's boot config
-// carries its command, never its own environment, whose values may be
-// secrets, which must not appear in host files (LOG-2): StartService
+// job's storage. The boot config of a VM that runs its image's command, a
+// service's or, under container_command image, the job's container's,
+// carries the command, never a service's own environment, whose values may
+// be secrets, which must not appear in host files (LOG-2): StartService
 // carries that.
 func (s *Server) vmSpec(j *job, vm *jobVM, hosts []*agentv1.Host) (*jobv1.VM, error) {
 	addr, mac, err := vmAddress(vm.index)
@@ -575,9 +591,10 @@ func (s *Server) vmSpec(j *job, vm *jobVM, hosts []*agentv1.Host) (*jobv1.VM, er
 		VsockPort:     agentPort,
 		LogLevel:      s.cfg.LogLevel,
 	}
-	if svc := vm.service; svc != nil {
+	if vm.command {
 		boot.Service = &agentv1.Service{Argv: serviceArgv(img), Healthcheck: bootHealthcheck(img.Healthcheck)}
-	} else {
+	}
+	if vm.service == nil {
 		// The directories steps expect.
 		for _, d := range guestDirs {
 			boot.GuestDirs = append(boot.GuestDirs, &agentv1.GuestDir{Path: d.path, Mode: d.mode})
@@ -809,30 +826,36 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 	for i, a := range agents {
 		wg.Go(func() {
 			err := a.WaitReady(readyCtx)
-			if err != nil || !isService(vms[i]) {
+			if err != nil || !runsCommand(vms[i]) {
 				answers <- answer{i, false, err}
 				return
 			}
 			starting[i].Store(true)
-			// Never sent again: a second call fails, and the service
+			// The job's container's command gets no env of its own: the
+			// plugin protocol passes the job's container none.
+			var env map[string]string
+			if isService(i) {
+				env = j.services[i-1].env.Reveal()
+			}
+			// Never sent again: a second call fails, and the command
 			// would start once anyway.
-			answers <- answer{i, true, a.StartService(readyCtx, j.services[i-1].env.Reveal())}
+			answers <- answer{i, true, a.StartService(readyCtx, env)}
 		})
 	}
 	// Every goroutine ends, once readyCtx and healthCtx do at the latest.
 	defer func() { cancel(); cancelHealth(); wg.Wait() }()
 	// answered[i] is set once VM i's answer is read.
 	ready, answered := make([]bool, len(vms)), make([]bool, len(vms))
-	// left counts every VM still to be ready and every service's health
+	// left counts every VM still to be ready and every command's health
 	// still to wait for.
 	left := len(vms)
 	for _, vm := range vms {
-		if vm.GetBoot().GetService() != nil {
+		if runsCommand(vm) {
 			left++
 		}
 	}
 	waitingSince := make([]time.Time, len(vms))
-	// pending marks each service whose health is still to wait for.
+	// pending marks each VM whose command's health is still to wait for.
 	pending := make([]bool, len(vms))
 	// A Health that failed, for any reason but Start's own end, is most
 	// likely its VM dying: the job process's events say so within the
@@ -843,7 +866,9 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 	// they end when the launcher reaches the end of its stdout, which no
 	// process is left to hold open, so they are read to their end before
 	// the exit is reported. It names the first VM not yet ready or, once
-	// every agent has answered, the first service whose health is pending.
+	// every agent has answered, the first VM whose command's health is
+	// pending: the job's container's, under container_command image, or a
+	// service's.
 	events, exited := j.proc.Events, j.proc.Exited
 	exitedErr := func() error {
 		i := slices.Index(ready, false)
@@ -851,7 +876,7 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 			i = max(slices.Index(pending, true), 0)
 		}
 		vm := vms[i]
-		return &outputError{fmt.Sprintf("VM %s: its job process exited during boot", vm.GetName()), vmOutput(tail(vm.GetVmLog()), tail(vm.GetConsole())), isService(vm)}
+		return &outputError{fmt.Sprintf("VM %s: its job process exited during boot", vm.GetName()), vmOutput(tail(vm.GetVmLog()), tail(vm.GetConsole())), isService(i)}
 	}
 	// A StartService whose connection failed is how the plugin first sees
 	// a service's VM die: lost is that failure, reported once the VM's exit
@@ -866,7 +891,7 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 			if a.err == nil {
 				ready[a.i] = true
 				p.line("VM %s (%d CPUs, %d MiB) ready in %s", vm.GetName(), vm.GetCpus(), vm.GetMemoryMib(), seconds(time.Since(booting)))
-				if vm.GetBoot().GetService() != nil {
+				if runsCommand(vm) {
 					waitingSince[a.i], pending[a.i] = time.Now(), true
 					wg.Go(func() { awaitHealth(healthCtx, a.i, agents[a.i], healths) })
 				}
@@ -882,18 +907,18 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 			switch {
 			case !a.pinged:
 				summary := fmt.Sprintf("VM %s: the agent did not answer within %v", vm.GetName(), s.cfg.ReadyTimeout)
-				return &outputError{summary, output, isService(vm)}
+				return &outputError{summary, output, isService(a.i)}
 			// gRPC ends a call at its deadline on its own, through the
 			// server's grpc-timeout or the stream's reset, so its
 			// DeadlineExceeded can come before readyCtx reports its end.
 			// The agent never sends that code itself.
 			case readyCtx.Err() != nil || status.Code(a.err) == codes.DeadlineExceeded:
-				summary := fmt.Sprintf("VM %s: the agent did not start its service within %v", vm.GetName(), s.cfg.ReadyTimeout)
-				return &outputError{summary, output, true}
+				summary := fmt.Sprintf("VM %s: the agent did not start %s within %v", vm.GetName(), started(a.i), s.cfg.ReadyTimeout)
+				return &outputError{summary, output, isService(a.i)}
 			case status.Code(a.err) == codes.FailedPrecondition:
-				return &outputError{serviceNotStarted(vm, a.err), output, true}
+				return &outputError{commandNotStarted(a.i, vm, a.err), output, isService(a.i)}
 			case lost == nil:
-				lost = &outputError{fmt.Sprintf("VM %s: the agent's connection failed as it started its service: %v", vm.GetName(), a.err), output, true}
+				lost = &outputError{fmt.Sprintf("VM %s: the agent's connection failed as it started %s: %v", vm.GetName(), started(a.i), a.err), output, isService(a.i)}
 				timer := time.NewTimer(s.cfg.LostAgentGrace)
 				defer timer.Stop()
 				lostC = timer.C
@@ -902,6 +927,11 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 			return lost
 		case h := <-healths:
 			name := vms[h.i].GetName()
+			// A service is named as one, the job's container as its VM.
+			who, waiting, healthy := "VM "+name, "waiting for the job's container's health", "the job's container healthy"
+			if isService(h.i) {
+				who, waiting, healthy = "service "+name, "waiting for a service's health", "service healthy"
+			}
 			if !h.starting && h.err == nil {
 				pending[h.i] = false
 			}
@@ -919,19 +949,19 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 				}
 				continue
 			case h.starting:
-				p.log.Info("waiting for a service's health", "vm", name)
-				p.line("waiting for service %s to be healthy", name)
+				p.log.Info(waiting, "vm", name)
+				p.line("waiting for %s to be healthy", who)
 				continue
 			case h.resp.GetState() == agentv1.HealthResponse_STATE_UNHEALTHY:
 				var out string
 				if last := lastLines(h.resp.GetOutput()); last != "" {
 					out = "\nlast health check:\n" + last
 				}
-				return &outputError{"service " + name + " is unhealthy", out, true}
+				return &outputError{who + " is unhealthy", out, isService(h.i)}
 			case h.resp.GetState() == agentv1.HealthResponse_STATE_HEALTHY:
 				took := time.Since(waitingSince[h.i])
-				p.log.Info("service healthy", "vm", name, "took", took.Round(time.Millisecond))
-				p.line("service %s healthy after %s", name, seconds(took))
+				p.log.Info(healthy, "vm", name, "took", took.Round(time.Millisecond))
+				p.line("%s healthy after %s", who, seconds(took))
 			}
 			if left--; left == 0 {
 				return nil
@@ -959,13 +989,13 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 					for a := range answers {
 						if a.i == i {
 							if status.Code(a.err) == codes.FailedPrecondition && readyCtx.Err() == nil {
-								return &outputError{serviceNotStarted(vms[i], a.err), vmOutput(x.GetLogTail(), x.GetConsoleTail()), true}
+								return &outputError{commandNotStarted(i, vms[i], a.err), vmOutput(x.GetLogTail(), x.GetConsoleTail()), isService(i)}
 							}
 							break
 						}
 					}
 				}
-				return vmExited(vms[i].GetName()+" exited during boot", x, isService(vms[i]))
+				return vmExited(vms[i].GetName()+" exited during boot", x, isService(i))
 			}
 			// The reason names the cause first: the job network, the
 			// scratch disk, a disk or the VM, or, for the plugin's own
@@ -989,16 +1019,26 @@ func (s *Server) waitReady(ctx context.Context, j *job, vms []*jobv1.VM, agents 
 // quotes: the guest sends it, so its size is never taken on trust.
 const maxAgentMessage = 1 << 10
 
-// serviceNotStarted is the summary of a failed Start whose service's VM, vm,
-// answered StartService with err, the agent's FailedPrecondition: the VM's
-// name, the service's, and the agent's message, which names only the
-// command's argv[0] and why, never a value of its env (LOG-2).
-func serviceNotStarted(vm *jobv1.VM, err error) string {
+// commandNotStarted is the summary of a failed Start whose VM vm, VM i of
+// its job spec, answered StartService with err, the agent's
+// FailedPrecondition: the VM's name, what StartService started, and the
+// agent's message, which names only the command's argv[0] and why, never a
+// value of its env (LOG-2).
+func commandNotStarted(i int, vm *jobv1.VM, err error) string {
 	msg := status.Convert(err).Message()
 	if len(msg) > maxAgentMessage {
 		msg = msg[:maxAgentMessage]
 	}
-	return fmt.Sprintf("VM %s: its service did not start: %s", vm.GetName(), strings.ToValidUTF8(msg, ""))
+	return fmt.Sprintf("VM %s: %s did not start: %s", vm.GetName(), started(i), strings.ToValidUTF8(msg, ""))
+}
+
+// started names what StartService starts on VM i of a job spec, in a
+// message: its service, or the job's container's command.
+func started(i int) string {
+	if isService(i) {
+		return "its service"
+	}
+	return "its command"
 }
 
 // healthEvent is what awaitHealth tells waitReady of VM i's service: that
@@ -1158,9 +1198,14 @@ func vmExited(what string, x *jobv1.VMExited, service bool) *outputError {
 	return &outputError{fmt.Sprintf("VM %s (%d)", what, x.GetExitCode()), vmOutput(x.GetLogTail(), x.GetConsoleTail()), service}
 }
 
-// isService says whether vm runs one of the job's services, not the job's
-// container.
-func isService(vm *jobv1.VM) bool { return vm.GetBoot().GetService() != nil }
+// isService says whether VM i of a job spec runs one of the job's services:
+// every VM but the job's container, VM 0.
+func isService(i int) bool { return i > 0 }
+
+// runsCommand says whether vm runs its image's command, which its agent
+// starts once StartService asks: a service's VM, and the job's container's
+// under container_command image.
+func runsCommand(vm *jobv1.VM) bool { return vm.GetBoot().GetService() != nil }
 
 // outputError is a failure that quotes what a VM wrote: summary says what
 // failed (the VM's name, what happened, its exit code), and output is the
