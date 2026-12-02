@@ -3,10 +3,12 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -50,17 +52,51 @@ func TestBootReturnsTheReadWriteDisks(t *testing.T) {
 }
 
 // fakeFlusher records Flush's calls to the kernel, and fails the freeze of
-// a place in fail.
+// a place in fail. Like the kernel's, it keeps a place it froze frozen: a
+// later freeze of it succeeds and freezes nothing more, as the real
+// flusher takes the kernel's EBUSY. Its calls may come from two flushes at
+// once. When holdSync is set, its first sync closes syncing, then waits for
+// holdSync to close.
 type fakeFlusher struct {
-	calls []string
-	fail  map[string]error
+	fail     map[string]error
+	holdSync chan struct{}
+	syncing  chan struct{}
+
+	mu       sync.Mutex
+	calls    []string
+	frozen   map[string]bool
+	refrozen int
+	held     bool
 }
 
-func (f *fakeFlusher) sync() { f.calls = append(f.calls, "sync") }
+func (f *fakeFlusher) sync() {
+	f.mu.Lock()
+	f.calls = append(f.calls, "sync")
+	hold := f.holdSync != nil && !f.held
+	f.held = f.held || hold
+	f.mu.Unlock()
+	if hold {
+		close(f.syncing)
+		<-f.holdSync
+	}
+}
 
 func (f *fakeFlusher) freeze(place string, dev uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, fmt.Sprintf("freeze %s %#x", place, dev))
-	return f.fail[place]
+	if err := f.fail[place]; err != nil {
+		return err
+	}
+	if f.frozen[place] {
+		f.refrozen++
+		return nil
+	}
+	if f.frozen == nil {
+		f.frozen = map[string]bool{}
+	}
+	f.frozen[place] = true
+	return nil
 }
 
 // Flush syncs, then freezes each read-write disk at its mount point, checked
@@ -115,5 +151,27 @@ func TestFreezeRefusesAnotherFilesystem(t *testing.T) {
 	}
 	if err := (kernelFlusher{}).freeze(dir+"/missing", st.Dev); err == nil {
 		t.Error("freeze of a missing place succeeded")
+	}
+}
+
+// Once the agent's own flush, as its command exited, has ended, a Flush
+// that comes before the agent stops serving answers with that flush's
+// result, which covers it, and flushes nothing more.
+func TestFlushOnceStoppingAnswersWithTheExitFlush(t *testing.T) {
+	t.Parallel()
+	f := &fakeFlusher{}
+	s := &server{log: slog.New(slog.DiscardHandler), flusher: f, rwDisks: []rwDisk{{"/data", "/data", 0xfe10}}}
+	s.flushes.stop(nil)
+	c := startServer(t, s)
+	if _, err := c.Flush(testContext(t), &agentv1.FlushRequest{}); err != nil {
+		t.Errorf("Flush after a successful exit flush: %v", err)
+	}
+	s.flushes.stop(errors.New("disk /data: invalid argument"))
+	_, err := c.Flush(testContext(t), &agentv1.FlushRequest{})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "disk /data: invalid argument") {
+		t.Errorf("Flush after a failed exit flush = %v, want FailedPrecondition naming disk /data", err)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("Flush made %v once the agent was stopping, want nothing", f.calls)
 	}
 }

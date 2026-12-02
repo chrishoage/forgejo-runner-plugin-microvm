@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -67,8 +69,15 @@ type serviceRun struct {
 	lis chan net.Listener
 	// stopGrace, when positive, replaces the guest's stopGrace.
 	stopGrace time.Duration
-	conn      *grpc.ClientConn
-	code      chan int
+	// rwDisks are what the fake prepare returns: the read-write disks
+	// boot mounted.
+	rwDisks []rwDisk
+	// flusher, when set, is the guest's flusher.
+	flusher flusher
+	// exitFlushGrace, when positive, replaces the guest's exitFlushGrace.
+	exitFlushGrace time.Duration
+	conn           *grpc.ClientConn
+	code           chan int
 }
 
 // newServiceRun returns a run of the agent in a test root whose console is
@@ -117,7 +126,7 @@ func (r *serviceRun) bootConfig(argv []string) *agentv1.BootConfig {
 func (r *serviceRun) start(t *testing.T, cfg *agentv1.BootConfig) {
 	t.Helper()
 	g := guest{
-		prepare: func(*agentv1.BootConfig) ([]rwDisk, error) { return nil, nil },
+		prepare: func(*agentv1.BootConfig) ([]rwDisk, error) { return r.rwDisks, nil },
 		root:    r.root,
 		listen: func(uint32) (net.Listener, error) {
 			if r.listenErr != nil {
@@ -130,7 +139,9 @@ func (r *serviceRun) start(t *testing.T, cfg *agentv1.BootConfig) {
 			return lis, err
 		},
 		stdout: r.console, stderr: r.console,
-		stopGrace: cmp.Or(r.stopGrace, stopGrace),
+		stopGrace:      cmp.Or(r.stopGrace, stopGrace),
+		flusher:        r.flusher,
+		exitFlushGrace: cmp.Or(r.exitFlushGrace, exitFlushGrace),
 	}
 	log := slog.New(slog.NewTextHandler(&r.log, nil))
 	go func() { r.code <- run(log, cfg, g) }()
@@ -547,5 +558,380 @@ func TestServiceIsKilledWhenTheListenerFails(t *testing.T) {
 			t.Fatalf("the service's child %d still runs %v after the agent returned", child, serviceBound)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// exitOnRelease returns a command that exits with code once release is
+// called, so StartService has answered before it exits.
+func exitOnRelease(t *testing.T, code int) (argv []string, release func()) {
+	t.Helper()
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"sh", "-c", fmt.Sprintf("read -r line < %s; exit %d", fifo, code)}, func() {
+		t.Helper()
+		if err := os.WriteFile(fifo, []byte("stop\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// When its command exits, the agent of a VM with read-write storage flushes
+// it as Flush does, a sync then a freeze of each read-write disk, before it
+// returns the command's exit code; a VM with a read-write mount only
+// syncs, and one with only read-only storage flushes nothing. A failed
+// flush is logged, and the agent still returns the command's exit code.
+func TestCommandExitFlushesReadWriteStorage(t *testing.T) {
+	t.Parallel()
+	disks := []rwDisk{{"/data", "/data", 0xfe10}, {"/cache", "/real/cache", 0xfe20}}
+	for _, tc := range []struct {
+		name    string
+		mounts  []*agentv1.Mount
+		disks   []*agentv1.Disk
+		rwDisks []rwDisk
+		fail    map[string]error
+		want    []string
+	}{
+		{
+			name:    "read-write disks",
+			disks:   []*agentv1.Disk{{BlockId: "disk0", Target: "/data", ReadWrite: true}, {BlockId: "disk1", Target: "/cache", ReadWrite: true}},
+			rwDisks: disks,
+			want:    []string{"sync", "freeze /data 0xfe10", "freeze /real/cache 0xfe20"},
+		},
+		{
+			name:   "a read-write mount",
+			mounts: []*agentv1.Mount{{Tag: "mount0", Target: "/srv", ReadWrite: true}},
+			want:   []string{"sync"},
+		},
+		{
+			name:   "read-only storage",
+			mounts: []*agentv1.Mount{{Tag: "mount0", Target: "/srv"}},
+			disks:  []*agentv1.Disk{{BlockId: "disk0", Target: "/opt"}},
+		},
+		{
+			name:    "a disk that can't be frozen",
+			disks:   []*agentv1.Disk{{BlockId: "disk0", Target: "/data", ReadWrite: true}, {BlockId: "disk1", Target: "/cache", ReadWrite: true}},
+			rwDisks: disks,
+			fail:    map[string]error{"/data": syscall.EINVAL},
+			want:    []string{"sync", "freeze /data 0xfe10", "freeze /real/cache 0xfe20"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newServiceRun(t)
+			f := &fakeFlusher{fail: tc.fail}
+			r.flusher, r.rwDisks = f, tc.rwDisks
+			argv, release := exitOnRelease(t, 3)
+			cfg := r.bootConfig(argv)
+			cfg.Mounts, cfg.Disks = tc.mounts, tc.disks
+			r.start(t, cfg)
+			r.mustStartService(t, nil)
+			release()
+			if code := r.wait(t); code != 3 {
+				t.Errorf("the agent returned %d, want the command's 3", code)
+			}
+			if !slices.Equal(f.calls, tc.want) {
+				t.Errorf("the agent made %v as its command exited, want %v", f.calls, tc.want)
+			}
+			log := r.log.String()
+			if tc.fail != nil && (!strings.Contains(log, "level=WARN") || !strings.Contains(log, "disk /data: invalid argument")) {
+				t.Errorf("the log doesn't warn of the failed flush:\n%s", log)
+			}
+		})
+	}
+}
+
+// blockingFlusher's sync blocks until release is closed, once it has
+// closed synced.
+type blockingFlusher struct {
+	synced, release chan struct{}
+}
+
+func newBlockingFlusher(t *testing.T) *blockingFlusher {
+	t.Helper()
+	f := &blockingFlusher{synced: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-f.release:
+		default:
+			close(f.release)
+		}
+	})
+	return f
+}
+
+func (f *blockingFlusher) sync() {
+	close(f.synced)
+	<-f.release
+}
+
+func (*blockingFlusher) freeze(string, uint64) error { return nil }
+
+// While it flushes after its command exited, the agent still serves, so the
+// plugin's own Flush at Remove reaches it rather than finding it gone; it
+// returns once the flush is done.
+func TestCommandExitFlushServesUntilDone(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	f := newBlockingFlusher(t)
+	r.flusher = f
+	argv, release := exitOnRelease(t, 0)
+	cfg := r.bootConfig(argv)
+	cfg.Mounts = []*agentv1.Mount{{Tag: "mount0", Target: "/srv", ReadWrite: true}}
+	r.start(t, cfg)
+	r.mustStartService(t, nil)
+	release()
+	select {
+	case <-f.synced:
+	case <-time.After(serviceBound):
+		t.Fatalf("the agent doesn't flush within %v of its command's exit; its log:\n%s", serviceBound, r.log.String())
+	}
+	r.ping(t)
+	if r.returned() {
+		t.Fatal("the agent returned while its flush runs")
+	}
+	close(f.release)
+	if code := r.wait(t); code != 0 {
+		t.Errorf("the agent returned %d, want the command's 0", code)
+	}
+}
+
+// A flush that hangs after the command exited holds the agent for at most
+// its grace: the agent then logs it and returns the command's exit code,
+// so the VM stops.
+func TestCommandExitFlushIsBounded(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	r.flusher = newBlockingFlusher(t)
+	r.exitFlushGrace = 10 * time.Millisecond
+	argv, release := exitOnRelease(t, 5)
+	cfg := r.bootConfig(argv)
+	cfg.Mounts = []*agentv1.Mount{{Tag: "mount0", Target: "/srv", ReadWrite: true}}
+	r.start(t, cfg)
+	r.mustStartService(t, nil)
+	release()
+	if code := r.wait(t); code != 5 {
+		t.Errorf("the agent returned %d, want the command's 5", code)
+	}
+	if log := r.log.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "the flush did not finish") {
+		t.Errorf("the log doesn't warn of the hung flush:\n%s", log)
+	}
+}
+
+// Once its command has exited, the agent refuses every call that would
+// start work in the guest, Exec, CopyIn and CopyOut, with Unavailable, so
+// the plugin waits for the VM's exit and reports it, as when the agent is
+// gone; no step starts during the exit flush. It still answers Ping.
+func TestCommandExitRefusesNewWork(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	f := newBlockingFlusher(t)
+	r.flusher = f
+	argv, release := exitOnRelease(t, 0)
+	cfg := r.bootConfig(argv)
+	cfg.Mounts = []*agentv1.Mount{{Tag: "mount0", Target: "/srv", ReadWrite: true}}
+	r.start(t, cfg)
+	r.mustStartService(t, nil)
+	release()
+	select {
+	case <-f.synced:
+	case <-time.After(serviceBound):
+		t.Fatalf("the agent doesn't flush within %v of its command's exit; its log:\n%s", serviceBound, r.log.String())
+	}
+	c := r.client()
+	wantRefused := func(call string, err error) {
+		t.Helper()
+		if status.Code(err) != codes.Unavailable || !strings.Contains(status.Convert(err).Message(), "the VM's command exited") {
+			t.Errorf("%s after the command exited = %v, want Unavailable saying the VM's command exited", call, err)
+		}
+	}
+	marker := filepath.Join(r.root, "step-ran")
+	_, err := runExec(testContext(t), t, c, &agentv1.ExecRequest{Argv: []string{"touch", marker}, WorkingDir: "/"})
+	wantRefused("Exec", err)
+	wantRefused("CopyIn", copyIn(t, c, filepath.Join(r.root, "dest"), tarOf(t, entry{name: "f", body: "x", mode: 0o644})))
+	out, err := c.CopyOut(testContext(t), &agentv1.CopyOutRequest{Path: r.root})
+	if err == nil {
+		_, err = out.Recv()
+	}
+	wantRefused("CopyOut", err)
+	r.ping(t)
+	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused Exec ran its command: %v", err)
+	}
+	close(f.release)
+	if code := r.wait(t); code != 0 {
+		t.Errorf("the agent returned %d, want the command's 0", code)
+	}
+}
+
+// The plugin's Flush, from a Remove that comes while the agent flushes as
+// its command exited, succeeds: each flush freezes what the other has not,
+// and a disk the other froze is no error. The agent then logs no failed
+// flush and returns the command's exit code.
+func TestFlushDuringTheCommandExitFlush(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	f := &fakeFlusher{holdSync: make(chan struct{}), syncing: make(chan struct{})}
+	r.flusher = f
+	r.rwDisks = []rwDisk{{"/data", "/data", 0xfe10}, {"/cache", "/real/cache", 0xfe20}}
+	argv, release := exitOnRelease(t, 4)
+	cfg := r.bootConfig(argv)
+	cfg.Disks = []*agentv1.Disk{{BlockId: "disk0", Target: "/data", ReadWrite: true}, {BlockId: "disk1", Target: "/cache", ReadWrite: true}}
+	r.start(t, cfg)
+	r.mustStartService(t, nil)
+	release()
+	select {
+	case <-f.syncing:
+	case <-time.After(serviceBound):
+		t.Fatalf("the agent doesn't flush within %v of its command's exit; its log:\n%s", serviceBound, r.log.String())
+	}
+	if _, err := r.client().Flush(testContext(t), &agentv1.FlushRequest{}); err != nil {
+		t.Errorf("Flush during the agent's own flush: %v", err)
+	}
+	close(f.holdSync)
+	if code := r.wait(t); code != 4 {
+		t.Errorf("the agent returned %d, want the command's 4", code)
+	}
+	if f.refrozen != 2 {
+		t.Errorf("the agent's own flush met %d frozen disks, want both, which the plugin's Flush froze", f.refrozen)
+	}
+	if log := r.log.String(); strings.Contains(log, "level=WARN") {
+		t.Errorf("the log warns of a failed flush:\n%s", log)
+	}
+}
+
+// twoFlushes is a fakeFlusher whose first sync, the agent's own flush's as
+// its command exited, closes agentSyncing and waits for agentRelease, and
+// whose second, the plugin's Flush's, closes pluginSyncing and waits for
+// pluginRelease.
+type twoFlushes struct {
+	fakeFlusher
+	syncs                        atomic.Int32
+	agentSyncing, agentRelease   chan struct{}
+	pluginSyncing, pluginRelease chan struct{}
+}
+
+func newTwoFlushes(t *testing.T) *twoFlushes {
+	t.Helper()
+	f := &twoFlushes{
+		agentSyncing: make(chan struct{}), agentRelease: make(chan struct{}),
+		pluginSyncing: make(chan struct{}), pluginRelease: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		for _, c := range []chan struct{}{f.agentRelease, f.pluginRelease} {
+			select {
+			case <-c:
+			default:
+				close(c)
+			}
+		}
+	})
+	return f
+}
+
+func (f *twoFlushes) sync() {
+	f.fakeFlusher.sync()
+	switch f.syncs.Add(1) {
+	case 1:
+		close(f.agentSyncing)
+		<-f.agentRelease
+	case 2:
+		close(f.pluginSyncing)
+		<-f.pluginRelease
+	}
+}
+
+// startFlushBehindTheAgents starts a run whose command exits with 4, once
+// two read-write disks are mounted, and lets its own flush reach its sync;
+// then it calls the plugin's Flush, and returns once that has reached its
+// own sync, with the channel the Flush's result comes on.
+func startFlushBehindTheAgents(t *testing.T, r *serviceRun, f *twoFlushes) <-chan error {
+	t.Helper()
+	r.flusher = f
+	r.rwDisks = []rwDisk{{"/data", "/data", 0xfe10}, {"/cache", "/real/cache", 0xfe20}}
+	argv, release := exitOnRelease(t, 4)
+	cfg := r.bootConfig(argv)
+	cfg.Disks = []*agentv1.Disk{{BlockId: "disk0", Target: "/data", ReadWrite: true}, {BlockId: "disk1", Target: "/cache", ReadWrite: true}}
+	r.start(t, cfg)
+	r.mustStartService(t, nil)
+	release()
+	select {
+	case <-f.agentSyncing:
+	case <-time.After(serviceBound):
+		t.Fatalf("the agent doesn't flush within %v of its command's exit; its log:\n%s", serviceBound, r.log.String())
+	}
+	flushed := make(chan error, 1)
+	go func() {
+		_, err := r.client().Flush(testContext(t), &agentv1.FlushRequest{})
+		flushed <- err
+	}()
+	select {
+	case <-f.pluginSyncing:
+	case <-time.After(serviceBound):
+		t.Fatalf("the plugin's Flush doesn't reach its sync within %v; its log:\n%s", serviceBound, r.log.String())
+	}
+	return flushed
+}
+
+// The plugin's Flush, from a Remove that came while the agent flushed as
+// its command exited, and still running when the agent's own flush ends,
+// finishes and succeeds before the agent stops serving: else the stop
+// would cut it, and the plugin would warn of a flush that failed. The
+// agent then returns the command's exit code.
+func TestFlushOutlastingTheCommandExitFlush(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	f := newTwoFlushes(t)
+	flushed := startFlushBehindTheAgents(t, r, f)
+	close(f.agentRelease)
+	// The agent's own flush ends; the agent then waits for the plugin's.
+	deadline := time.Now().Add(serviceBound)
+	for !strings.Contains(r.log.String(), "waiting for the Flush calls in flight") {
+		select {
+		case err := <-flushed:
+			t.Fatalf("the plugin's Flush ended before its sync did: %v; the agent's log:\n%s", err, r.log.String())
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the agent doesn't wait for the plugin's Flush within %v; its log:\n%s", serviceBound, r.log.String())
+		}
+	}
+	if r.returned() {
+		t.Fatal("the agent returned while the plugin's Flush runs")
+	}
+	close(f.pluginRelease)
+	if err := <-flushed; err != nil {
+		t.Errorf("the plugin's Flush: %v", err)
+	}
+	if code := r.wait(t); code != 4 {
+		t.Errorf("the agent returned %d, want the command's 4", code)
+	}
+	if f.refrozen != 2 {
+		t.Errorf("the plugin's Flush met %d frozen disks, want both, which the agent's flush froze", f.refrozen)
+	}
+	if log := r.log.String(); strings.Contains(log, "level=WARN") {
+		t.Errorf("the log warns of a failed flush:\n%s", log)
+	}
+}
+
+// A plugin's Flush that hangs after the agent's own flush has ended holds
+// the agent for no longer than the exit flush's grace: the agent then logs
+// it and returns the command's exit code, so the VM stops.
+func TestFlushOutlastingTheCommandExitFlushIsBounded(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	f := newTwoFlushes(t)
+	r.exitFlushGrace = 50 * time.Millisecond
+	flushed := startFlushBehindTheAgents(t, r, f)
+	close(f.agentRelease)
+	if code := r.wait(t); code != 4 {
+		t.Errorf("the agent returned %d, want the command's 4", code)
+	}
+	if log := r.log.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "the Flush calls in flight did not finish") {
+		t.Errorf("the log doesn't warn of the hung Flush:\n%s", log)
+	}
+	if err := <-flushed; err == nil {
+		t.Error("the plugin's hung Flush succeeded once the agent stopped")
 	}
 }
