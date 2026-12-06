@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
@@ -76,8 +77,10 @@ type serviceRun struct {
 	flusher flusher
 	// exitFlushGrace, when positive, replaces the guest's exitFlushGrace.
 	exitFlushGrace time.Duration
-	conn           *grpc.ClientConn
-	code           chan int
+	// execExited, when set, is the guest's execExited.
+	execExited func()
+	conn       *grpc.ClientConn
+	code       chan int
 }
 
 // newServiceRun returns a run of the agent in a test root whose console is
@@ -142,6 +145,7 @@ func (r *serviceRun) start(t *testing.T, cfg *agentv1.BootConfig) {
 		stopGrace:      cmp.Or(r.stopGrace, stopGrace),
 		flusher:        r.flusher,
 		exitFlushGrace: cmp.Or(r.exitFlushGrace, exitFlushGrace),
+		execExited:     r.execExited,
 	}
 	log := slog.New(slog.NewTextHandler(&r.log, nil))
 	go func() { r.code <- run(log, cfg, g) }()
@@ -765,6 +769,113 @@ func TestCommandExitRefusesNewWork(t *testing.T) {
 	}
 }
 
+// awaitStop returns once the agent has begun to stop serving: the client's
+// connection has left READY, which a graceful stop's GOAWAY does, and a
+// stop at once's closed connection.
+func (r *serviceRun) awaitStop(t *testing.T) {
+	t.Helper()
+	ctx := testContext(t)
+	for st := r.conn.GetState(); st == connectivity.Ready; st = r.conn.GetState() {
+		if !r.conn.WaitForStateChange(ctx, st) {
+			t.Errorf("the agent doesn't stop serving; its log:\n%s", r.log.String())
+			return
+		}
+	}
+}
+
+// An Exec whose command has exited as the agent's own command exits, here
+// by releasing it, reports its exit and output before the agent stops
+// serving, though the agent is already stopping when it sends them: a step
+// that makes the VM's command exit still gets its own result. The agent
+// then returns the command's exit code, with no warning.
+func TestExecThatExitedReportsAsTheCommandExits(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	argv, release := exitOnRelease(t, 7)
+	r.execExited = func() {
+		release()
+		r.awaitStop(t)
+	}
+	r.start(t, r.bootConfig(argv))
+	r.mustStartService(t, nil)
+	res, err := runExec(testContext(t), t, r.client(), sh(`echo stepped`))
+	if err != nil || res.code != 0 || res.stdout != "stepped\n" {
+		t.Errorf("the Exec = %+v, %v; want exit 0 and its output; the agent's log:\n%s", res, err, r.log.String())
+	}
+	if code := r.wait(t); code != 7 {
+		t.Errorf("the agent returned %d, want the command's 7", code)
+	}
+	if log := r.log.String(); strings.Contains(log, "level=WARN") {
+		t.Errorf("the log warns:\n%s", log)
+	}
+}
+
+// An Exec whose command still runs when the agent's own command exits is
+// ended: its command is killed and the call fails with Unavailable, saying
+// the VM's command exited, rather than report the kill as the step's exit,
+// and the agent stops at once, without waiting out its grace.
+func TestExecStillRunningEndsAsTheCommandExits(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	r.exitFlushGrace = 10 * serviceBound
+	argv, release := exitOnRelease(t, 5)
+	r.start(t, r.bootConfig(argv))
+	r.mustStartService(t, nil)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	execErr := make(chan error, 1)
+	go func() {
+		res, err := runExec(testContext(t), t, r.client(), sh(`echo $$ > `+pidFile+`; exec sleep 1000`))
+		if err == nil {
+			err = fmt.Errorf("it ended with %+v", res)
+		}
+		execErr <- err
+	}()
+	pid := waitForPid(t, pidFile, "sleep")
+	release()
+	if code := r.wait(t); code != 5 {
+		t.Errorf("the agent returned %d, want the command's 5", code)
+	}
+	err := <-execErr
+	if status.Code(err) != codes.Unavailable || !strings.Contains(status.Convert(err).Message(), "the VM's command exited") {
+		t.Errorf("the running Exec = %v, want Unavailable saying the VM's command exited", err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("the running Exec's command %d still runs: %v", pid, err)
+	}
+}
+
+// An Exec that has exited but can't finish its report holds the agent for
+// no longer than its grace: the agent then logs it and returns the
+// command's exit code, so the VM stops.
+func TestExecReportAsTheCommandExitsIsBounded(t *testing.T) {
+	t.Parallel()
+	r := newServiceRun(t)
+	r.exitFlushGrace = 50 * time.Millisecond
+	argv, release := exitOnRelease(t, 7)
+	hold := make(chan struct{})
+	r.execExited = func() {
+		release()
+		<-hold
+	}
+	r.start(t, r.bootConfig(argv))
+	t.Cleanup(func() { close(hold) })
+	r.mustStartService(t, nil)
+	execErr := make(chan error, 1)
+	go func() {
+		_, err := runExec(testContext(t), t, r.client(), sh(`true`))
+		execErr <- err
+	}()
+	if code := r.wait(t); code != 7 {
+		t.Errorf("the agent returned %d, want the command's 7", code)
+	}
+	if log := r.log.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "the calls in flight did not finish") {
+		t.Errorf("the log doesn't warn of the held Exec:\n%s", log)
+	}
+	if err := <-execErr; err == nil {
+		t.Error("the held Exec succeeded once the agent stopped")
+	}
+}
+
 // The plugin's Flush, from a Remove that comes while the agent flushes as
 // its command exited, succeeds: each flush freezes what the other has not,
 // and a disk the other froze is no error. The agent then logs no failed
@@ -928,7 +1039,7 @@ func TestFlushOutlastingTheCommandExitFlushIsBounded(t *testing.T) {
 	if code := r.wait(t); code != 4 {
 		t.Errorf("the agent returned %d, want the command's 4", code)
 	}
-	if log := r.log.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "the Flush calls in flight did not finish") {
+	if log := r.log.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "the calls in flight did not finish") {
 		t.Errorf("the log doesn't warn of the hung Flush:\n%s", log)
 	}
 	if err := <-flushed; err == nil {

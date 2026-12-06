@@ -135,16 +135,12 @@ func (s *server) flush() error {
 // most grace, so a hung guest can't keep the VM up: the flush's goroutine
 // then ends with the agent. A flush that fails or outlives grace is
 // logged; a Flush that comes once it has ended answers with its result.
-//
-// It returns how long the agent may still let the Flush calls in flight, a
-// Remove's that came meanwhile, finish before it stops, so its stop
-// doesn't cut them and the plugin sees them succeed: what is left of
-// grace, or 0 when none is in flight.
-func (s *server) flushOnExit(cfg *agentv1.BootConfig, grace time.Duration) time.Duration {
+// A Flush still in flight then, a Remove's that came meanwhile, finishes
+// before the agent stops serving, within what is left of grace (run).
+func (s *server) flushOnExit(cfg *agentv1.BootConfig, grace time.Duration) {
 	if !hasReadWriteStorage(cfg) {
-		return 0
+		return
 	}
-	deadline := time.Now().Add(grace)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	done := make(chan error, 1)
@@ -154,15 +150,12 @@ func (s *server) flushOnExit(cfg *agentv1.BootConfig, grace time.Duration) time.
 		if err != nil {
 			s.log.Warn("flush", "err", err)
 		}
-		if !s.flushes.stop(err) {
-			return 0
+		if s.flushes.stop(err) {
+			s.log.Info("waiting for the Flush calls in flight")
 		}
-		s.log.Info("waiting for the Flush calls in flight")
-		return max(time.Until(deadline), 0)
 	case <-timer.C:
 		s.log.Warn("the flush did not finish; the agent exits without it", "grace", grace)
 		s.flushes.stop(fmt.Errorf("the agent's flush, as its command exited, did not finish within %v", grace))
-		return 0
 	}
 }
 
