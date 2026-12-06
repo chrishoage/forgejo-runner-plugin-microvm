@@ -179,7 +179,9 @@ type VM struct {
 	ScratchDisk      string `protobuf:"bytes,4,opt,name=scratch_disk,json=scratchDisk,proto3" json:"scratch_disk,omitempty"`
 	ScratchSizeBytes uint64 `protobuf:"varint,5,opt,name=scratch_size_bytes,json=scratchSizeBytes,proto3" json:"scratch_size_bytes,omitempty"`
 	// The VM log file (the VM child's stdout and stderr) and the console file,
-	// both in <state>/jobs/<id>/<n>/.
+	// both in <state>/jobs/<id>/<n>/. The job process alone writes them, from
+	// a pipe each, and holds each to 16 MiB: a file at that bound is rewritten
+	// as a marker line and its newest half.
 	VmLog   string `protobuf:"bytes,6,opt,name=vm_log,json=vmLog,proto3" json:"vm_log,omitempty"`
 	Console string `protobuf:"bytes,7,opt,name=console,proto3" json:"console,omitempty"`
 	// The unix socket libkrun maps to the agent's vsock port, which the plugin
@@ -802,9 +804,10 @@ type VMExited struct {
 	// The VM child's exit code.
 	ExitCode int32 `protobuf:"varint,2,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
 	// The end of the VM's console file, for the error that names why the VM
-	// stopped (VM-8, PROTO-10).
+	// stopped (VM-8, PROTO-10): the VM's last output, since the job process
+	// has copied all of it into the file before it sends the event.
 	ConsoleTail string `protobuf:"bytes,3,opt,name=console_tail,json=consoleTail,proto3" json:"console_tail,omitempty"`
-	// The end of the VM's log file.
+	// The end of the VM's log file, its last output too.
 	LogTail       string `protobuf:"bytes,4,opt,name=log_tail,json=logTail,proto3" json:"log_tail,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -585,8 +585,10 @@ func TestRunDoesNotWaitOnTheSpecsReader(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	bin := filepath.Join(t.TempDir(), "runner-microvm-job")
 	// With job control off, sh gives a background command /dev/null as
-	// stdin unless it is redirected explicitly.
-	script := "#!/bin/sh\nexec 3<&0\nsleep 1000 <&3 3<&- &\necho $! >" + pidFile + "\nexit 3\n"
+	// stdin unless it is redirected explicitly. It holds only stdin: a
+	// process holding the VM child's stdout, stderr or console, fd 5, is
+	// another test's (TestVMOutputEndsThoughAnotherProcessHoldsItOpen).
+	script := "#!/bin/sh\nexec 3<&0\nsleep 1000 <&3 3<&- 5>&- >/dev/null 2>&1 &\necho $! >" + pidFile + "\nexit 3\n"
 	testbin.Write(t, bin, script)
 	t.Cleanup(func() {
 		if b, err := os.ReadFile(pidFile); err == nil {

@@ -102,6 +102,7 @@ sudo -u runner-microvm runner-microvm serve
 - **SIGHUP reloads the profiles** (Reload, in [`configuration.md`](configuration.md#reload)); run `check` first. A running job keeps its profile.
 - **SIGTERM or SIGINT drains: the plugin takes no new jobs, serves the jobs it has until the runner removes each one, then exits 0.** A second SIGTERM or SIGINT ends every job at once and exits 0. A new job during the drain fails with `runner-microvm is shutting down`.
 - **A restart after a crash cleans up before serving.** A plugin killed without draining (`kill -9`, or a service manager's SIGKILL) takes its jobs' VMs with it, and its next start deletes what they left and logs `deleted crash leftovers`, before it binds the socket.
+- **A VM's console and VM log take at most 16 MiB each.** A file at that size is cut to its newest half, behind a first line saying earlier output was dropped, so a service that prints without end can't fill the state directory. For a moment a rewrite's temporary file takes 8 MiB more beside it.
 - **Kept job logs are never pruned.** With `keep_job_logs: true`, each job's logs stay in `<state_dir>/logs/<environment id>/` until you delete them; the Remove log line names the directory. Delete old ones on a schedule, for example `find /var/lib/runner-microvm/logs -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +`.
 
 ## Configuring the runner

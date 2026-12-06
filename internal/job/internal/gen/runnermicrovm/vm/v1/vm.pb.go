@@ -17,7 +17,11 @@
 //   - fd 4: the VM's end of the job network socket;
 //   - fd 5 and up: each disk's file, opened by the job process, in the
 //     order of disks: disks[i] is fd 5+i;
-//   - stdout and stderr: the VM log file.
+//   - the fd after the disks': the write end of the console's pipe;
+//   - stdout and stderr: the write end of the VM log's pipe.
+//
+// The job process copies each pipe into its file, the console file and the
+// VM log file, which the VM child and libkrun never open.
 
 package vmv1
 
@@ -58,7 +62,9 @@ type Spec struct {
 	// layer_tag, which the agent mounts.
 	LayerDir string `protobuf:"bytes,6,opt,name=layer_dir,json=layerDir,proto3" json:"layer_dir,omitempty"`
 	LayerTag string `protobuf:"bytes,14,opt,name=layer_tag,json=layerTag,proto3" json:"layer_tag,omitempty"`
-	// The file libkrun writes the VM's console to.
+	// The path libkrun opens and writes the VM's console to: the console
+	// pipe's inherited descriptor, as /proc/self/fd/<n>, never the console
+	// file, which only the job process writes.
 	Console string `protobuf:"bytes,7,opt,name=console,proto3" json:"console,omitempty"`
 	// The unix socket libkrun maps to the agent's vsock port, and that port:
 	// the same value as the boot config's vsock_port.
