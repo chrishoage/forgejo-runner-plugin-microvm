@@ -686,22 +686,34 @@ func (s *Server) vmSpec(j *job, vm *jobVM, hosts []*agentv1.Host) (*jobv1.VM, er
 	}, nil
 }
 
-// admit admits j, which is locked, to its disks and then the memory budget,
-// once its image is ready and before its job process starts, waiting in
-// arrival order while a disk isn't free for it or it doesn't fit (QUE-2,
-// QUE-3). Each disk is keyed by its source's device and inode, read here,
-// so two paths to one file share its queue; a source missing then fails
-// Start naming it, and one whose stat hangs ends with ctx (statUntil). Each wait sends a progress line and logs a line when it
-// starts and when it ends; a job admitted at once does neither (QUE-8). A
-// wait ends early only with ctx, or with the drain, which fails it with
-// errShuttingDown (QUE-6), even while its waiting line's send blocks: that
-// send gives up when the wait ends.
+// admit admits j, which is locked, to its disks, then, for a shared VM, its
+// profile's turn, and then the memory budget, once its image is ready and
+// before its job process starts, waiting in arrival order while a disk or
+// the turn isn't free for it or it doesn't fit (QUE-2, QUE-3). A shared VM
+// enters its queues only once the VM before it in its profile's line has
+// reached the turn (enterInOrder). Each disk is keyed by its source's
+// device and inode, read here, so two paths to one file share its queue; a
+// source missing then fails Start naming it, and one whose stat hangs ends
+// with ctx (statUntil). Each wait for a disk, the turn or memory sends a
+// progress line and logs a line when it starts and when it ends, a disk's
+// and the turn's naming their holders; a job admitted at once does neither
+// (QUE-8). Every admission's end may let a shared VM's jobs move to the VM
+// before it (regroupAll). A wait ends early only with ctx, or with the
+// drain, which fails it with errShuttingDown (QUE-6), even while its
+// waiting line's send blocks: that send gives up when the wait ends.
 func (s *Server) admit(ctx context.Context, j *job, p *progress) error {
 	disks, err := admissionDisks(ctx, s.statUntil, j.profile.Disks)
 	if err != nil {
 		return err
 	}
 	need := jobMemoryMiB(j.profile, j.services)
+	// A shared VM takes its profile's turn: one runs at a time, and one
+	// that waits for the VM before it keeps its place in the disk queues
+	// meanwhile. Its jobs said why they wait (startShared).
+	turn := ""
+	if j.owner != nil {
+		turn = j.profileName
+	}
 	waitCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if s.drainCtx.Err() != nil {
@@ -711,14 +723,27 @@ func (s *Server) admit(ctx context.Context, j *job, p *progress) error {
 	}
 	stop := context.AfterFunc(s.drainCtx, func() { cancel(context.Cause(s.drainCtx)) }) //nolint:contextcheck // the drain only cancels the wait's own context, derived from ctx
 	defer stop()
-	return s.admission.Admit(waitCtx, j.id, disks, need, admission.Observer{
+	if j.owner != nil {
+		if err := s.enterInOrder(waitCtx, j.owner); err != nil {
+			return err
+		}
+	}
+	err = s.admission.AdmitInTurn(waitCtx, j.id, turn, disks, need, admission.Observer{
+		InTurn: func() { j.owner.enter() },
 		Waiting: func(w admission.Wait) {
+			if w.Turn != "" {
+				// A turn is waited for only while a VM holds it, which
+				// may be one whose kill failed, holding it for good.
+				s.log.Info("waiting for turn", "env", j.id, "profile", w.Turn, "holders", strings.Join(w.Holders, ","), "ahead", w.Ahead)
+				p.lineUntil(waitCtx, "waiting for the turn of shared profile %s (held by %s; %d ahead)", w.Turn, strings.Join(s.holderNames(w.Holders), ", "), w.Ahead)
+				return
+			}
 			if d := w.Disk; d != nil {
 				// A disk is waited for only while some job holds it: a
 				// line's head that nobody holds up is admitted.
 				s.log.Info("waiting for disk", "env", j.id, "disk", d.Path, "mode", diskMode(d.ReadWrite),
 					"holders", strings.Join(w.Holders, ","), "ahead", w.Ahead)
-				p.lineUntil(waitCtx, "waiting for disk %s (held by %s; %d ahead)", d.Path, strings.Join(w.Holders, ", "), w.Ahead)
+				p.lineUntil(waitCtx, "waiting for disk %s (held by %s; %d ahead)", d.Path, strings.Join(s.holderNames(w.Holders), ", "), w.Ahead)
 				return
 			}
 			s.log.Info("waiting for memory", "env", j.id, "need_mib", w.NeedMiB, "free_mib", w.FreeMiB, "cap_mib", w.CapMiB, "ahead", w.Ahead)
@@ -726,6 +751,15 @@ func (s *Server) admit(ctx context.Context, j *job, p *progress) error {
 		},
 		Waited: func(w admission.Wait, took time.Duration, err error) {
 			took = took.Round(time.Millisecond)
+			if w.Turn != "" {
+				if err != nil {
+					s.log.Info("stopped waiting for turn", "env", j.id, "profile", w.Turn, "took", took, "err", err)
+					return
+				}
+				s.log.Info("got turn", "env", j.id, "profile", w.Turn, "took", took)
+				p.line("got the turn of shared profile %s after %s", w.Turn, seconds(took))
+				return
+			}
 			if d := w.Disk; d != nil {
 				if err != nil {
 					s.log.Info("stopped waiting for disk", "env", j.id, "disk", d.Path, "mode", diskMode(d.ReadWrite), "took", took, "err", err)
@@ -743,6 +777,11 @@ func (s *Server) admit(ctx context.Context, j *job, p *progress) error {
 			p.line("got memory after %s", seconds(took))
 		},
 	})
+	if err == nil && j.owner != nil {
+		s.admitted(j.owner)
+	}
+	s.regroupAll()
+	return err
 }
 
 // admissionDisks returns ds as admission takes them: each keyed by its

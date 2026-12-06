@@ -56,12 +56,16 @@ func startShared(t *testing.T, c pluginv1alpha.BackendPluginClient, id string) [
 	return r.remaining()
 }
 
-// sharedVMOf returns srv's shared VM of the profile name, nil when none takes
-// jobs.
+// sharedVMOf returns srv's last shared VM of the profile name, nil when
+// none takes jobs.
 func sharedVMOf(srv *Server, name string) *sharedVM {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	return srv.shared[name]
+	chain := srv.shared[name]
+	if len(chain) == 0 || chain[len(chain)-1].stopping {
+		return nil
+	}
+	return chain[len(chain)-1]
 }
 
 // sharedAgent is the agent of a shared VM: it records the jobs begun and
@@ -438,89 +442,290 @@ func TestASharedVMNoJobWaitsOnStops(t *testing.T) {
 	}
 }
 
-// While a shared VM runs, a job whose label gives another image, or that
-// was created after a reload changed the profile, fails Create with
-// FailedPrecondition naming both; once the VM stops, both are created.
-func TestSharedVMKeepsItsImageAndProfile(t *testing.T) {
-	t.Parallel()
-	srv := newTestServer(t, &fakeCache{}, &fakeLauncher{agent: &sharedAgent{}})
-	prof := sharedProfiles(srv)
-	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
-	id := createShared(t, c, sharedLabel).GetEnvironmentId()
-	startShared(t, c, id)
-	other := "docker.io/library/debian:13"
-	_, err := c.Create(testContext(t), &pluginv1alpha.CreateRequest{LabelArg: other + ";profile=shared"})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Create with another image = %v, want FailedPrecondition", err)
+// nextLines fails t unless r's next progress lines match want, one each,
+// in order, and returns the submatches of the last.
+func nextLines(t *testing.T, what string, r *runningStart, want ...string) []string {
+	t.Helper()
+	var m []string
+	for _, w := range want {
+		l := r.next(t)
+		if m = regexp.MustCompile(at + w).FindStringSubmatch(l); m == nil {
+			t.Fatalf("%s progress line %q, want one matching %q", what, l, w)
+		}
 	}
-	if msg := status.Convert(err).Message(); !strings.Contains(msg, "running image "+testImage) || !strings.Contains(msg, "gives image "+other) {
-		t.Errorf("Create's message %q names not both images", msg)
-	}
-	reloaded := prof
-	reloaded.CPUs = 4
-	srv.SetProfiles(config.Profiles{"shared": reloaded})
-	_, err = c.Create(testContext(t), &pluginv1alpha.CreateRequest{LabelArg: sharedLabel})
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "before the config was reloaded") {
-		t.Fatalf("Create after a reload changed the profile = %v, want FailedPrecondition naming the reload", err)
-	}
-	if _, err := c.Remove(testContext(t), &pluginv1alpha.RemoveRequest{EnvironmentId: id}); err != nil {
-		t.Fatal(err)
-	}
-	createShared(t, c, sharedLabel)
-	createShared(t, c, other+";profile=shared")
+	return m
 }
 
-// Two jobs created before any shared VM runs, which differ in their image or
-// in their profile copy, are both created; the Start of the one that comes
-// second fails with FailedPrecondition naming both sides, the reloaded one
-// the VM's or the job's.
-func TestSharedConflictAtStart(t *testing.T) {
+// notEnded fails t if r has ended.
+func notEnded(t *testing.T, what string, r *runningStart) {
+	t.Helper()
+	select {
+	case err := <-r.done:
+		t.Fatalf("%s ended early: %v", what, err)
+	default:
+	}
+}
+
+// removeJob removes id on c, failing t unless Remove succeeds.
+func removeJob(t *testing.T, c pluginv1alpha.BackendPluginClient, id string) {
+	t.Helper()
+	if _, err := c.Remove(testContext(t), &pluginv1alpha.RemoveRequest{EnvironmentId: id}); err != nil {
+		t.Fatalf("Remove %s: %v", id, err)
+	}
+}
+
+// waitBehind waits until a job waits behind the job id in a disk queue or
+// a turn, or for the memory it holds.
+func waitBehind(t *testing.T, srv *Server, id string) {
+	t.Helper()
+	waitFor(t, "a job waiting behind "+id, func() bool {
+		_, ok := srv.admission.Behind(id)
+		return ok
+	})
+}
+
+// With a shared VM running and holding a read-write disk, a job on a
+// per-job profile wanting the disk waits, its line naming the shared VM as
+// the holder; a shared-profile job arriving after it waits behind it,
+// saying why, instead of attaching. Once the VM's job is removed, the VM
+// stops, the per-job job gets the disk, and only once that is removed
+// does the shared-profile job boot a VM of its own.
+func TestAJobWantingASharedVMsDiskGetsItFirst(t *testing.T) {
 	t.Parallel()
+	disk := diskFile(t, "rw.ext4")
+	shared := config.BuiltinProfile()
+	shared.Isolation, shared.WorkdirParent = config.IsolationNone, config.DefaultWorkdirParent
+	shared.Disks = []config.Disk{{Source: disk, Target: "/data", ReadWrite: true}}
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv, c, log := diskServer(t, launcher, config.Profiles{
+		"shared": shared, "rw": diskProfile(config.Disk{Source: disk, Target: "/data", ReadWrite: true}),
+	})
+	quoted := regexp.QuoteMeta(disk)
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	perJob := createProfile(t, c, "rw")
+	p := startInBackground(testContext(t), c, perJob)
+	p.waiting(t, regexp.MustCompile(at+`waiting for disk `+quoted+` \(held by shared VM shared \(`+vm1+`\); 0 ahead\)\n$`))
+
+	second := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r := startInBackground(testContext(t), c, second)
+	m := nextLines(t, "the second shared job's", r,
+		`waiting for shared VM shared: another job is waiting for its disk `+quoted+`; 1 jobs attached\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)
+	vm2 := m[1]
+	nextLines(t, "the second shared job's", r,
+		"image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for disk `+quoted+` \(held by shared VM shared \(`+vm1+`\); 1 ahead\)\n$`)
+	if !strings.Contains(log.String(), `msg="waiting for shared VM" env=`+second+` profile=shared shared_vm=`+vm2) {
+		t.Errorf("the plugin's log lacks the second shared job's wait:\n%s", log)
+	}
+	if strings.Contains(log.String(), "level=WARN") {
+		t.Errorf("a wait for a disk logged a warning:\n%s", log)
+	}
+
+	removeJob(t, c, first)
+	nextLines(t, "the per-job job's", p, `got disk `+quoted+` after `)
+	if err := p.result(t); err != nil {
+		t.Fatalf("the per-job job's Start, once the shared VM stopped: %v", err)
+	}
+	if n := launcher.launched(); n != 2 {
+		t.Fatalf("%d job processes launched, want the first shared VM's and the per-job job's", n)
+	}
+	notEnded(t, "the second shared job's Start, while the per-job job holds the disk,", r)
+
+	removeJob(t, c, perJob)
+	nextLines(t, "the second shared job's", r,
+		`got disk `+quoted+` after `,
+		`got shared VM shared \(image `+regexp.QuoteMeta(testImage)+`\) after \d+\.\d\ds\n$`,
+		`VM shared \(2 CPUs, 1024 MiB\) ready`,
+		`attached to shared VM shared, booted by this job`)
+	if err := r.result(t); err != nil {
+		t.Fatalf("the second shared job's Start: %v", err)
+	}
+	if n := launcher.launched(); n != 3 {
+		t.Errorf("%d job processes launched, want a second shared VM's last", n)
+	}
+	if !strings.Contains(log.String(), `msg="got shared VM" env=`+second+` profile=shared shared_vm=`+vm2+` took=`) {
+		t.Errorf("the plugin's log lacks the second shared job's got line:\n%s", log)
+	}
+	removeJob(t, c, second)
+}
+
+// A job whose label gives another image than the running shared VM's
+// waits for it to stop, saying why, with a warn in the plugin's log, and
+// boots a VM from its own image; a job arriving after it with the first
+// image waits behind it, and boots a third VM once the second stops.
+func TestAJobWithAnotherImageWaitsForTheSharedVM(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, &fakeCache{}, launcher)
+	log := withBudget(srv, 0)
+	sharedProfiles(srv)
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
 	other := "docker.io/library/debian:13"
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	second := createShared(t, c, other+";profile=shared").GetEnvironmentId()
+	r2 := startInBackground(testContext(t), c, second)
+	vm2 := nextLines(t, "the other image's", r2,
+		`waiting for shared VM shared: it is running image `+regexp.QuoteMeta(testImage)+`, this job's label gives image `+regexp.QuoteMeta(other)+`; 1 jobs attached\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	nextLines(t, "the other image's", r2, "image "+regexp.QuoteMeta(other)+" ready",
+		`waiting for the turn of shared profile shared \(held by shared VM shared \(`+vm1+`\); 0 ahead\)\n$`)
+	waitBehind(t, srv, vm1)
+
+	third := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r3 := startInBackground(testContext(t), c, third)
+	vm3 := nextLines(t, "the third job's", r3,
+		`waiting for shared VM shared: a job with another image is waiting for it to stop\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	nextLines(t, "the third job's", r3, "image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for the turn of shared profile shared \(held by shared VM shared \(`+vm1+`\); 1 ahead\)\n$`)
+	waitBehind(t, srv, vm2)
+	logged := log.String()
+	for _, id := range []string{second, third} {
+		if !regexp.MustCompile(`level=WARN msg="a job waits for its shared VM to stop, .*" env=` + id + ` profile=shared`).MatchString(logged) {
+			t.Errorf("the plugin's log lacks a warn for %s:\n%s", id, logged)
+		}
+	}
+	if n := launcher.launched(); n != 1 {
+		t.Fatalf("%d job processes launched while the first VM runs, want 1", n)
+	}
+
+	removeJob(t, c, first)
+	nextLines(t, "the other image's", r2,
+		`got the turn of shared profile shared after \d+\.\d\ds\n$`,
+		`got shared VM shared \(image `+regexp.QuoteMeta(other)+`\) after `,
+		`VM shared \(2 CPUs, 1024 MiB\) ready`,
+		`attached to shared VM shared, booted by this job`)
+	if err := r2.result(t); err != nil {
+		t.Fatalf("the other image's Start: %v", err)
+	}
+	if n := launcher.launched(); n != 2 {
+		t.Fatalf("%d job processes launched, want the other image's VM second", n)
+	}
+	notEnded(t, "the third job's Start, while the other image's VM runs,", r3)
+
+	removeJob(t, c, second)
+	nextLines(t, "the third job's", r3, `got the turn of shared profile shared after `, `got shared VM shared \(image `+regexp.QuoteMeta(testImage)+`\) after `)
+	for _, msg := range []string{`msg="waiting for turn" env=` + vm2 + ` profile=shared holders=` + vm1 + ` ahead=0`, `msg="got turn" env=` + vm3 + ` profile=shared took=`} {
+		if !strings.Contains(log.String(), msg) {
+			t.Errorf("the plugin's log lacks %s:\n%s", msg, log)
+		}
+	}
+	if err := r3.result(t); err != nil {
+		t.Fatalf("the third job's Start: %v", err)
+	}
+	if n := launcher.launched(); n != 3 {
+		t.Errorf("%d job processes launched, want a third VM", n)
+	}
+	launcher.mu.Lock()
+	jobs := []string{launcher.specs[0].GetJob(), launcher.specs[1].GetJob(), launcher.specs[2].GetJob()}
+	launcher.mu.Unlock()
+	if want := []string{vm1, vm2, vm3}; !slices.Equal(jobs, want) {
+		t.Errorf("the VMs booted in the order %q, want %q", jobs, want)
+	}
+	removeJob(t, c, third)
+}
+
+// After a reload that changes the shared profile, a job with the reloaded
+// profile waits for the VM running the profile as it was to stop, and
+// boots with the reloaded one; a job created before the reload, meeting a
+// VM booted after it, waits the same way. Each line names the reloaded
+// side.
+func TestAReloadedSharedProfileWaitsForTheVM(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
-		// reload reloads the profile between the jobs' Creates.
-		reload bool
-		label  string
-		// secondFirst starts the second job created first.
-		secondFirst bool
-		want        string
+		// oldFirst boots the VM with the profile as it was.
+		oldFirst bool
+		want     string
+		cpus     uint32
 	}{
-		"image":                  {label: other + ";profile=shared", want: "is running image " + testImage + ", and this job's label gives image " + other},
-		"reloaded for the job":   {reload: true, label: sharedLabel, want: "as it was before the config was reloaded, and this job has the reloaded profile"},
-		"reloaded before the VM": {reload: true, label: sharedLabel, secondFirst: true, want: "as reloaded after this job was created, and this job has the profile as it was before the reload"},
+		"the job reloaded": {oldFirst: true, want: "as it was before the config was reloaded, and this job has the reloaded profile", cpus: 4},
+		"the VM reloaded":  {want: "as reloaded after this job was created, and this job has the profile as it was before the reload", cpus: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			launcher := &fakeLauncher{agent: &sharedAgent{}}
 			srv := newTestServer(t, &fakeCache{}, launcher)
+			log := withBudget(srv, 0)
 			prof := sharedProfiles(srv)
 			c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
-			first := createShared(t, c, sharedLabel).GetEnvironmentId()
-			if tc.reload {
-				reloaded := prof
-				reloaded.CPUs = 4
-				srv.SetProfiles(config.Profiles{"shared": reloaded})
-			}
-			second := createShared(t, c, tc.label).GetEnvironmentId()
-			booter, refused := first, second
-			if tc.secondFirst {
-				booter, refused = second, first
+			old := createShared(t, c, sharedLabel).GetEnvironmentId()
+			reloaded := prof
+			reloaded.CPUs = 4
+			srv.SetProfiles(config.Profiles{"shared": reloaded})
+			current := createShared(t, c, sharedLabel).GetEnvironmentId()
+			booter, waiter := current, old
+			if tc.oldFirst {
+				booter, waiter = old, current
 			}
 			startShared(t, c, booter)
-			err := startInBackground(testContext(t), c, refused).result(t)
-			msg := status.Convert(err).Message()
-			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(msg, tc.want) || !strings.HasPrefix(msg, `label "`+tc.label+`": shared VM shared `) {
-				t.Fatalf("the second Start = %v, want FailedPrecondition with the label, then %q", err, tc.want)
+			r := startInBackground(testContext(t), c, waiter)
+			nextLines(t, "the waiting job's", r,
+				`waiting for shared VM shared: it is running with profile shared `+tc.want+`; 1 jobs attached\n$`,
+				`booting shared VM shared \(shared-[0-9a-f]+\)\n$`)
+			if !strings.Contains(log.String(), `level=WARN msg="a job waits for its shared VM to stop, `) {
+				t.Errorf("the plugin's log lacks the warn:\n%s", log)
 			}
-			if n := launcher.launched(); n != 1 {
-				t.Errorf("%d job processes launched, want the one shared VM's", n)
+			removeJob(t, c, booter)
+			if err := r.result(t); err != nil {
+				t.Fatalf("the waiting job's Start: %v", err)
 			}
-			for _, id := range []string{first, second} {
-				if _, err := c.Remove(testContext(t), &pluginv1alpha.RemoveRequest{EnvironmentId: id}); err != nil {
-					t.Errorf("Remove %s: %v", id, err)
-				}
+			if got := cpusOfSpec(t, launcher, 1); got != tc.cpus {
+				t.Errorf("the second VM has %d CPUs, want the waiting job's profile's %d", got, tc.cpus)
 			}
+			removeJob(t, c, waiter)
 		})
+	}
+}
+
+// A wait for a shared VM ends like any wait at Start: cancelling the
+// Start ends it with Canceled, logged as stopped, and the drain with
+// Unavailable; the VM nobody waits for any more never boots.
+func TestAWaitForASharedVMEnds(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, &fakeCache{}, launcher)
+	log := withBudget(srv, 0)
+	sharedProfiles(srv)
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
+	other := "docker.io/library/debian:13" + ";profile=shared"
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	cancelled, drained := createShared(t, c, other).GetEnvironmentId(), createShared(t, c, other).GetEnvironmentId()
+	ctx, cancel := context.WithCancel(testContext(t))
+	r := startInBackground(ctx, c, cancelled)
+	vm2 := nextLines(t, "the cancelled job's", r, `waiting for shared VM shared: it is running image `, `booting shared VM shared \((shared-[0-9a-f]+)\)`)[1]
+	waitBehind(t, srv, vm1)
+	cancel()
+	if err := r.result(t); status.Code(err) != codes.Canceled {
+		t.Fatalf("the cancelled waiting Start = %v, want Canceled", err)
+	}
+	// Remove waits for the cancelled Start to have returned.
+	removeJob(t, c, cancelled)
+	if !strings.Contains(log.String(), `msg="stopped waiting for shared VM" env=`+cancelled+` profile=shared shared_vm=`+vm2+` took=`) {
+		t.Errorf("the cancelled wait was not logged as stopped:\n%s", log)
+	}
+	waitFor(t, "the cancelled wait's VM to stop", func() bool { _, ok := srv.admission.Behind(vm1); return !ok })
+
+	r = startInBackground(testContext(t), c, drained)
+	nextLines(t, "the drained job's", r, `waiting for shared VM shared: it is running image `)
+	waitBehind(t, srv, vm1)
+	srv.Drain()
+	if err := r.result(t); status.Code(err) != codes.Unavailable {
+		t.Fatalf("the waiting Start during the drain = %v, want Unavailable", err)
+	}
+	removeJob(t, c, drained)
+	removeJob(t, c, first)
+	if n := launcher.launched(); n != 1 {
+		t.Errorf("%d job processes launched, want only the first VM's", n)
 	}
 }
 
@@ -721,4 +926,331 @@ func TestAStartCancelledInBeginJobEndsTheJob(t *testing.T) {
 	if n := launcher.alive(); n != 0 {
 		t.Errorf("%d job processes alive after the shared VM's stop", n)
 	}
+}
+
+// A shared VM made because a job waited behind the running one for its
+// disk waits for nothing once that job's wait ends: its jobs attach to the
+// running VM, saying they got it, it leaves the line and its queues
+// without booting, and a job arriving after attaches at once.
+func TestAQueuedSharedVMWhoseReasonEndsMovesItsJobs(t *testing.T) {
+	t.Parallel()
+	disk := diskFile(t, "rw.ext4")
+	shared := config.BuiltinProfile()
+	shared.Isolation, shared.WorkdirParent = config.IsolationNone, config.DefaultWorkdirParent
+	shared.Disks = []config.Disk{{Source: disk, Target: "/data", ReadWrite: true}}
+	agent := &sharedAgent{}
+	launcher := &fakeLauncher{agent: agent}
+	srv, c, log := diskServer(t, launcher, config.Profiles{
+		"shared": shared, "rw": diskProfile(config.Disk{Source: disk, Target: "/data", ReadWrite: true}),
+	})
+	quoted := regexp.QuoteMeta(disk)
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	perJob := createProfile(t, c, "rw")
+	ctx, cancel := context.WithCancel(testContext(t))
+	p := startInBackground(ctx, c, perJob)
+	p.waiting(t, regexp.MustCompile(at+`waiting for disk `+quoted))
+
+	second := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r := startInBackground(testContext(t), c, second)
+	vm2 := nextLines(t, "the second shared job's", r,
+		`waiting for shared VM shared: another job is waiting for its disk `+quoted+`; 1 jobs attached\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	nextLines(t, "the second shared job's", r,
+		"image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for disk `+quoted+` \(held by shared VM shared \(`+vm1+`\); 1 ahead\)\n$`)
+
+	cancel()
+	if err := p.result(t); status.Code(err) != codes.Canceled {
+		t.Fatalf("the per-job job's cancelled Start = %v, want Canceled", err)
+	}
+	nextLines(t, "the second shared job's", r,
+		`got shared VM shared \(image `+regexp.QuoteMeta(testImage)+`\) after \d+\.\d\ds\n$`,
+		`attaching to running shared VM shared \(`+vm1+`\); 1 other jobs in it\n$`,
+		`attached to shared VM shared, booted by another job\n$`)
+	if err := r.result(t); err != nil {
+		t.Fatalf("the second shared job's Start: %v", err)
+	}
+	if !strings.Contains(log.String(), `msg="the shared VM waits for nothing any more: its jobs attach to the VM before it" env=`+vm2+` profile=shared shared_vm=`+vm1+` jobs=1`) {
+		t.Errorf("the plugin's log lacks the move:\n%s", log)
+	}
+	waitFor(t, "the queued VM to leave the line", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.shared["shared"]) == 1
+	})
+	if _, ok := srv.admission.Behind(vm1); ok {
+		t.Error("a job still waits behind the running VM once the queued one left")
+	}
+	if strings.Contains(log.String(), "failed to boot") {
+		t.Errorf("the queued VM's cancelled boot logged a failure:\n%s", log)
+	}
+
+	third := createShared(t, c, sharedLabel).GetEnvironmentId()
+	wantLines(t, "the third shared job's", startShared(t, c, third),
+		`attaching to running shared VM shared \(`+vm1+`\); 2 other jobs in it\n$`)
+	if n := launcher.launched(); n != 1 {
+		t.Errorf("%d job processes launched, want only the running VM's", n)
+	}
+	agent.mu.Lock()
+	begun := len(agent.begun)
+	agent.mu.Unlock()
+	if begun != 3 {
+		t.Errorf("%d jobs begun in the running VM, want 3", begun)
+	}
+	for _, id := range []string{perJob, first, second, third} {
+		removeJob(t, c, id)
+	}
+}
+
+// With a shared VM running and holding the memory budget, a job on a
+// per-job profile waits for memory, and a shared-profile job arriving after
+// it waits behind it, saying why, instead of attaching: otherwise a steady
+// stream of shared jobs would keep the memory from it, and from every job
+// queued for memory after it. Once the per-job job's wait is cancelled, the
+// queued shared job attaches to the running VM. Once a second per-job job
+// waits and the VM's jobs are removed, the VM stops, the per-job job gets
+// the memory, and the queued shared job boots a VM once that is removed.
+func TestAJobWaitingForASharedVMsMemoryGetsItFirst(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, &fakeCache{}, launcher)
+	log := withBudget(srv, 1024)
+	shared := config.BuiltinProfile()
+	shared.Isolation, shared.WorkdirParent = config.IsolationNone, config.DefaultWorkdirParent
+	srv.SetProfiles(config.Profiles{"shared": shared, "small": diskProfile()})
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+	memoryWait := regexp.MustCompile(at + `waiting for memory: needs 512 MiB, 0 of 1024 MiB free; 0 ahead\n$`)
+
+	cancelled := createProfile(t, c, "small")
+	ctx, cancel := context.WithCancel(testContext(t))
+	p := startInBackground(ctx, c, cancelled)
+	p.waiting(t, memoryWait)
+	waitBehind(t, srv, vm1)
+
+	second := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r := startInBackground(testContext(t), c, second)
+	vm2 := nextLines(t, "the second shared job's", r,
+		`waiting for shared VM shared: another job is waiting for memory; 1 jobs attached\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	nextLines(t, "the second shared job's", r,
+		"image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for the turn of shared profile shared \(held by shared VM shared \(`+vm1+`\); 0 ahead\)\n$`)
+
+	cancel()
+	if err := p.result(t); status.Code(err) != codes.Canceled {
+		t.Fatalf("the per-job job's cancelled Start = %v, want Canceled", err)
+	}
+	nextLines(t, "the second shared job's", r,
+		`got shared VM shared \(image `+regexp.QuoteMeta(testImage)+`\) after \d+\.\d\ds\n$`,
+		`attaching to running shared VM shared \(`+vm1+`\); 1 other jobs in it\n$`)
+	if err := r.result(t); err != nil {
+		t.Fatalf("the second shared job's Start: %v", err)
+	}
+	if !strings.Contains(log.String(), `msg="the shared VM waits for nothing any more: its jobs attach to the VM before it" env=`+vm2+` profile=shared shared_vm=`+vm1+` jobs=1`) {
+		t.Errorf("the plugin's log lacks the move:\n%s", log)
+	}
+	removeJob(t, c, cancelled)
+
+	perJob := createProfile(t, c, "small")
+	q := startInBackground(testContext(t), c, perJob)
+	q.waiting(t, memoryWait)
+	waitBehind(t, srv, vm1)
+	third := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r3 := startInBackground(testContext(t), c, third)
+	nextLines(t, "the third shared job's", r3,
+		`waiting for shared VM shared: another job is waiting for memory; 2 jobs attached\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)
+	nextLines(t, "the third shared job's", r3,
+		"image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for the turn of shared profile shared \(held by shared VM shared \(`+vm1+`\); 0 ahead\)\n$`)
+
+	removeJob(t, c, first)
+	notEnded(t, "the per-job job's Start, while the shared VM keeps a job,", q)
+	removeJob(t, c, second)
+	nextLines(t, "the per-job job's", q, `got memory after `)
+	if err := q.result(t); err != nil {
+		t.Fatalf("the per-job job's Start, once the shared VM stopped: %v", err)
+	}
+	if n := launcher.launched(); n != 2 {
+		t.Fatalf("%d job processes launched, want the first shared VM's and the per-job job's", n)
+	}
+	nextLines(t, "the third shared job's", r3,
+		`got the turn of shared profile shared after `,
+		`waiting for memory: needs 1024 MiB, 512 of 1024 MiB free; 0 ahead\n$`)
+	notEnded(t, "the third shared job's Start, while the per-job job holds memory,", r3)
+
+	removeJob(t, c, perJob)
+	nextLines(t, "the third shared job's", r3,
+		`got memory after `,
+		`got shared VM shared \(image `+regexp.QuoteMeta(testImage)+`\) after \d+\.\d\ds\n$`,
+		`VM shared \(2 CPUs, 1024 MiB\) ready`,
+		`attached to shared VM shared, booted by this job`)
+	if err := r3.result(t); err != nil {
+		t.Fatalf("the third shared job's Start: %v", err)
+	}
+	if n := launcher.launched(); n != 3 {
+		t.Errorf("%d job processes launched, want a second shared VM's last", n)
+	}
+	removeJob(t, c, third)
+}
+
+// A shared VM whose kill fails keeps its profile's turn: the next VM's
+// jobs see it wait for the turn, naming the VM holding it, in their
+// progress and the plugin's log, which has an error for the kill.
+func TestATurnHeldByAnUnkilledSharedVMIsShown(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, &fakeCache{}, launcher)
+	log := withBudget(srv, 0)
+	sharedProfiles(srv)
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+	launcher.setKillFails(1)
+	removeJob(t, c, first)
+	if !strings.Contains(log.String(), `level=ERROR msg="the shared VM could not be killed: it keeps its disks, its memory and its profile's turn, so no other shared VM of the profile boots while the plugin runs" env=`+vm1+` profile=shared`) {
+		t.Errorf("the plugin's log lacks the failed kill's error:\n%s", log)
+	}
+
+	second := createShared(t, c, sharedLabel).GetEnvironmentId()
+	ctx, cancel := context.WithCancel(testContext(t))
+	r := startInBackground(ctx, c, second)
+	nextLines(t, "the next job's", r,
+		`booting shared VM shared \(shared-[0-9a-f]+\)\n$`,
+		"image "+regexp.QuoteMeta(testImage)+" ready",
+		`waiting for the turn of shared profile shared \(held by `+vm1+`; 0 ahead\)\n$`)
+	if !regexp.MustCompile(`msg="waiting for turn" env=shared-[0-9a-f]+ profile=shared holders=` + vm1 + ` ahead=0`).MatchString(log.String()) {
+		t.Errorf("the plugin's log lacks the wait for the turn:\n%s", log)
+	}
+	cancel()
+	if err := r.result(t); status.Code(err) != codes.Canceled {
+		t.Fatalf("the waiting Start = %v, want Canceled", err)
+	}
+	removeJob(t, c, second)
+}
+
+// The line's order is the turn's: a VM behind one still pulling its image
+// boots only after it, however soon its own image is ready.
+func TestSharedVMsTakeTheTurnInLineOrder(t *testing.T) {
+	t.Parallel()
+	other := "docker.io/library/debian:13"
+	cache := &fakeCache{block: true, blockRefs: map[string]bool{other: true}, entered: make(chan string, 1), release: make(chan struct{})}
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, cache, launcher)
+	sharedProfiles(srv)
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	second := createShared(t, c, other+";profile=shared").GetEnvironmentId()
+	r2 := startInBackground(testContext(t), c, second)
+	vm2 := nextLines(t, "the slow image's", r2, `waiting for shared VM shared: it is running image `, `booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	within(t, cache.entered, "the slow image's Acquire")
+
+	third := createShared(t, c, sharedLabel).GetEnvironmentId()
+	r3 := startInBackground(testContext(t), c, third)
+	vm3 := nextLines(t, "the cached image's", r3,
+		`waiting for shared VM shared: a job with another image is waiting for it to stop\n$`,
+		`booting shared VM shared \((shared-[0-9a-f]+)\)\n$`)[1]
+	nextLines(t, "the cached image's", r3, "image "+regexp.QuoteMeta(testImage)+" ready")
+
+	// The first VM stops while the second still pulls: the third, its
+	// image ready, waits for the second.
+	removeJob(t, c, first)
+	close(cache.release)
+	if err := r2.result(t); err != nil {
+		t.Fatalf("the slow image's Start: %v", err)
+	}
+	notEnded(t, "the cached image's Start, while the slow image's VM runs,", r3)
+	removeJob(t, c, second)
+	if err := r3.result(t); err != nil {
+		t.Fatalf("the cached image's Start: %v", err)
+	}
+	launcher.mu.Lock()
+	var jobs []string
+	for _, spec := range launcher.specs {
+		jobs = append(jobs, spec.GetJob())
+	}
+	launcher.mu.Unlock()
+	if want := []string{vm1, vm2, vm3}; !slices.Equal(jobs, want) {
+		t.Errorf("the VMs booted in the order %q, want the line's, %q", jobs, want)
+	}
+	removeJob(t, c, third)
+}
+
+// A job meeting its shared VM's boot already failed fails with its error,
+// and says nothing of attaching to it, nor that it got it: its wait is
+// logged as stopped.
+func TestAJobMeetingAFailedBootSaysNothingOfIt(t *testing.T) {
+	t.Parallel()
+	srv := newTestServer(t, &fakeCache{}, &fakeLauncher{})
+	log := withBudget(srv, 0)
+	booted := make(chan struct{})
+	close(booted)
+	boom := errors.New("the VM exited during boot")
+	vm := &sharedVM{job: &job{id: "shared-00000001", profileName: "shared"}, booted: booted, bootErr: boom, moved: make(chan struct{}), changed: make(chan struct{})}
+	j := &job{id: "job-1", profileName: "shared", image: testImage, vm: vm}
+	var lines []string
+	p := &progress{ctx: testContext(t), log: srv.log, sink: func(l string) { lines = append(lines, l) }}
+	w := srv.waitForShared(j, vm, p, "it is running image x", false)
+	lines = nil
+	err := srv.awaitShared(testContext(t), j, p, false, w)
+	w.ended(err)
+	if !errors.Is(err, boom) {
+		t.Errorf("awaitShared = %v, want the boot's error", err)
+	}
+	if len(lines) != 0 {
+		t.Errorf("progress lines %q for a failed boot, want none", lines)
+	}
+	if logged := log.String(); strings.Contains(logged, `msg="got shared VM"`) || !strings.Contains(logged, `msg="stopped waiting for shared VM"`) {
+		t.Errorf("the plugin's log has a got line, or no stopped one:\n%s", logged)
+	}
+}
+
+// A shared VM whose admission is released, still tearing down, is not the
+// VM a job arriving then waits for: the job boots the next VM, saying
+// nothing of waiting.
+func TestAJobAfterASharedVMsReleaseDoesNotWaitForIt(t *testing.T) {
+	t.Parallel()
+	cache := &fakeCache{releasing: make(chan string, 8), unrelease: make(chan struct{})}
+	launcher := &fakeLauncher{agent: &sharedAgent{}}
+	srv := newTestServer(t, cache, launcher)
+	sharedProfiles(srv)
+	c := pluginv1alpha.NewBackendPluginClient(serve(t, srv))
+	first := createShared(t, c, sharedLabel).GetEnvironmentId()
+	startShared(t, c, first)
+	vm1 := sharedVMOf(srv, "shared").job.id
+
+	removed := make(chan error, 1)
+	go func() {
+		_, err := c.Remove(testContext(t), &pluginv1alpha.RemoveRequest{EnvironmentId: first})
+		removed <- err
+	}()
+	// The VM's admission is released before its image's.
+	for job := ""; job != vm1; {
+		job = within(t, cache.releasing, "a Release of the cache")
+	}
+	second := createShared(t, c, sharedLabel).GetEnvironmentId()
+	lines := startShared(t, c, second)
+	if len(lines) == 0 || !regexp.MustCompile(at+`booting shared VM shared \(shared-[0-9a-f]+\)\n$`).MatchString(lines[0]) {
+		t.Errorf("the next job's lines %q, want it to boot a VM at once", lines)
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "waiting for shared VM") || strings.Contains(l, "got shared VM") {
+			t.Errorf("the next job's line %q, want no wait for the VM tearing down", l)
+		}
+	}
+	close(cache.unrelease)
+	if err := within(t, removed, "the first job's Remove"); err != nil {
+		t.Fatalf("Remove %s: %v", first, err)
+	}
+	removeJob(t, c, second)
 }

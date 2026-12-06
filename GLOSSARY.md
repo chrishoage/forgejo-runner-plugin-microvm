@@ -38,7 +38,7 @@ A profile with `isolation: none`, an unstable key: every job on a label that nam
 _Avoid_: multitenant profile, host mode (forgejo-runner's own mode, which a shared profile resembles)
 
 **Shared VM**:
-The one VM of a shared profile, owned by the plugin as an internal job of one VM outside the job table: booted by the first job that needs it, from that job's label's image, attached to by every job that arrives while it runs, and stopped, flushed, when its last job leaves.
+The one VM of a shared profile, owned by the plugin as an internal job of one VM outside the job table: booted by the first job that needs it, from that job's label's image, attached to by the jobs that arrive while it runs, until one waits for one of its disks or needs another image or profile copy, and stopped, flushed, when its last job leaves.
 _Avoid_: host VM, pool
 
 **Memory budget**:
@@ -50,7 +50,7 @@ A job's taking of what it needs before its VMs boot, at Start: its disks and its
 _Avoid_: scheduling, reservation
 
 **Wait**:
-The time a job spends at Start before its admission. It ends only when the job is admitted, cancelled, timed out or removed, or the plugin drains.
+The time a job spends at Start before its admission. It ends only when the job is admitted, cancelled, timed out or removed, or the plugin drains. A job on a shared profile that can't attach to the running shared VM, because a job waits for one of its disks or the job needs another image or profile copy, waits for that VM's attached jobs to leave and the VM to stop, then for its own VM's admission.
 _Avoid_: block, hold
 
 **Config file**:
@@ -176,7 +176,7 @@ A job process's hold on a disk, which the VM child it is attached to shares, unt
 _Avoid_: lease, reservation
 
 **Disk queue**:
-The arrival-order line of jobs that want one disk, readers and writers alike. Readers next to each other in the line share the disk; a writer has it alone, and readers behind a waiting writer wait for it. One file is one disk queue, whatever path names it.
+The arrival-order line of jobs that want one disk, readers and writers alike. Readers next to each other in the line share the disk; a writer has it alone, and readers behind a waiting writer wait for it. One file is one disk queue, whatever path names it. A shared VM holds its place in the queue of each of its disks, and its attached jobs are one group of readers in it: a job attaches only while no job waits behind the VM there.
 _Avoid_: lock (the disk lock is the job process's hold, which the queue precedes)
 
 **Flush**:
