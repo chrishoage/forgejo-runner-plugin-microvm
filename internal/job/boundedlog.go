@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -16,6 +17,32 @@ import (
 // can write either without end, and the state filesystem they are on also
 // holds the image cache and every other job's scratch disk (#159).
 const logBound = 16 << 20
+
+// testLogBound is the bound, in bytes, that a test's own build of the job
+// binary sets with -ldflags -X, so that a test whose guest writes its
+// console past the bound needn't push 16 MiB through libkrun's console,
+// which takes it well under 1 MiB a second. It is empty in every shipped
+// binary, which has no config key or flag for it.
+var testLogBound string
+
+// minLogBound is the least a test-only bound may be: far above the marker
+// line's length, which a rewritten file starts with.
+const minLogBound = 1 << 10
+
+// parseLogBound returns testLogBound's bound, or logBound when it is empty.
+func parseLogBound(s string) (int64, error) {
+	if s == "" {
+		return logBound, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("the test-only log bound: %w", err)
+	}
+	if n < minLogBound {
+		return 0, fmt.Errorf("the test-only log bound %q is below %d bytes", s, minLogBound)
+	}
+	return n, nil
+}
 
 // logRetry is how long a boundedLog drops output after a failed write
 // before it tries the file again: a full filesystem fails every write, and
@@ -60,7 +87,7 @@ type boundedLog struct {
 }
 
 // openBoundedLog opens the log file at path, creating it, to append to what
-// it holds. bound is far above the marker line's length.
+// it holds. bound is at least minLogBound.
 func openBoundedLog(path string, bound int64, log *slog.Logger) (*boundedLog, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600) //nolint:gosec // G304: a log file the plugin named in the spec
 	if err != nil {

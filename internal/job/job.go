@@ -288,6 +288,10 @@ type vmExit struct {
 // (PROTO-10): a mount or a disk, by its source, the scratch disk, whose path
 // names its VM's directory, or the VM.
 func runVMs(ctx context.Context, spec *jobv1.Spec, links []*os.File, live *os.File, th *thread, out io.Writer, log *slog.Logger, open outputOpener) error {
+	bound, err := parseLogBound(testLogBound)
+	if err != nil {
+		return fail(out, err)
+	}
 	vms, err := prepareVMs(ctx, spec, links, th)
 	if err != nil {
 		return fail(out, err)
@@ -304,7 +308,7 @@ func runVMs(ctx context.Context, spec *jobv1.Spec, links []*os.File, live *os.Fi
 	running := 0
 	var startErr, sendErr error
 	for i, v := range vms {
-		cmd, output, err := startVM(ctx, spec, v, open, logBound, live, th, log)
+		cmd, output, err := startVM(ctx, spec, v, open, bound, live, th, log)
 		if err != nil {
 			startErr = fmt.Errorf("VM %s: %w", v.vm.GetName(), err)
 			break
