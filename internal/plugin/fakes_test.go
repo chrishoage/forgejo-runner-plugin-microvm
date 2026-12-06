@@ -98,10 +98,12 @@ type fakeCache struct {
 	// every other image has none.
 	healthchecks map[string]*imagecache.Healthcheck
 	// block makes Acquire send its job on entered, then wait for its
-	// context, or for release to close when it is set.
-	block   bool
-	entered chan string
-	release chan struct{}
+	// context, or for release to close when it is set; blockRefs, when
+	// set, makes only the Acquires of those references do so.
+	block     bool
+	blockRefs map[string]bool
+	entered   chan string
+	release   chan struct{}
 	// unwind, when set, makes a cancelled Acquire wait for it to close
 	// before it returns, as a call still unwinding.
 	unwind chan struct{}
@@ -119,7 +121,7 @@ func (c *fakeCache) Acquire(ctx context.Context, req imagecache.Request) (imagec
 	c.mu.Lock()
 	c.acquired = append(c.acquired, req)
 	c.mu.Unlock()
-	if c.block {
+	if c.block && (c.blockRefs == nil || c.blockRefs[req.Ref]) {
 		select {
 		case c.entered <- req.Job:
 		case <-ctx.Done():

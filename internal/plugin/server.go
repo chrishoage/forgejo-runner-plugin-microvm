@@ -140,10 +140,13 @@ type Server struct {
 	// BackendPlugin service until Drain, then NOT_SERVING.
 	health *health.Server
 
-	// shared are the shared VMs that take jobs, by their profile's name:
-	// guarded by mu. sharedVMs counts the shared VMs' owners still running,
-	// which Close waits for.
-	shared    map[string]*sharedVM
+	// shared are the shared VMs of each profile, by its name, in the order
+	// they were made, from then until they have stopped: the first holds
+	// the profile's turn, or will, and those after it wait for it to stop,
+	// the last taking the jobs that arrive meanwhile (attach). Guarded by
+	// mu. sharedVMs counts the shared VMs' owners still running, which
+	// Close waits for.
+	shared    map[string][]*sharedVM
 	sharedVMs sync.WaitGroup
 
 	// removals counts the removals in progress of jobs Remove or the
@@ -270,6 +273,8 @@ type job struct {
 	// reply is lost, until the job is ended there (EndJob).
 	vm    *sharedVM
 	begun bool
+	// owner, set only on a shared VM's own job, is the VM it is.
+	owner *sharedVM
 }
 
 // agentJob is the job id j's agent calls name: its own in a shared VM,
@@ -309,7 +314,7 @@ func NewServer(log *slog.Logger, cfg Config) (*Server, error) {
 	drainCtx, startDrain := context.WithCancelCause(context.Background())
 	return &Server{
 		log: log, cfg: cfg, runtime: rt, jobs: map[string]*job{}, profiles: cfg.Profiles,
-		drained: make(chan struct{}), health: hs, newID: newID, shared: map[string]*sharedVM{},
+		drained: make(chan struct{}), health: hs, newID: newID, shared: map[string][]*sharedVM{},
 		admission: admission.New(cfg.MaxMemoryMiB), drainCtx: drainCtx, startDrain: startDrain,
 		statDisk: os.Stat, statting: map[string]struct{}{},
 	}, nil
@@ -678,14 +683,6 @@ func (s *Server) add(ctx context.Context, image, hostname string, services []ser
 	if s.draining {
 		return nil, errShuttingDown
 	}
-	// Checked again here, where it can't change before the job is in the
-	// table: a VM booted since Create's own check could only make it
-	// stricter, and Start checks once more as it attaches.
-	if prof.Shared() {
-		if err := s.sharedConflict(label, name, image, prof); err != nil {
-			return nil, err
-		}
-	}
 	for {
 		id, err := s.newID()
 		if err != nil {
@@ -940,7 +937,7 @@ func (s *Server) remove(ctx context.Context, j *job) error {
 	// its memory, for good: nothing removes it again.
 	reaped, err := s.stop(context.WithoutCancel(ctx), j)
 	if reaped {
-		s.admission.Release(j.id)
+		s.release(j)
 	}
 	// When j was its shared VM's last job, the VM stops, flushed, as any
 	// job's VM is at Remove; Remove returns once it has.
@@ -1042,6 +1039,19 @@ func (s *Server) stop(ctx context.Context, j *job) (reaped bool, err error) {
 		}
 	}
 	return true, err
+}
+
+// release gives back j's admission. A shared VM's no longer holds its
+// profile's turn then, recorded in the same step under s.mu, so no job
+// arriving meanwhile takes the VM, now only tearing down, for the one it
+// waits for (sharedWait).
+func (s *Server) release(j *job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admission.Release(j.id)
+	if vm := j.owner; vm != nil {
+		vm.admitted = false
+	}
 }
 
 func (s *Server) jobStateDir(id string) string {
