@@ -30,7 +30,7 @@ func (kernel) resolveTarget(root, guestPath string) (string, error) {
 		return "", fmt.Errorf("open the root %s: %w", root, err)
 	}
 	defer func() { _ = syscall.Close(rootFd) }()
-	fd, place, err := walkDir(rootFd, guestPath, 0o755, true)
+	fd, place, err := walkDir(rootFd, guestPath, 0o755, true, nil)
 	if err != nil {
 		return "", err
 	}
@@ -80,7 +80,7 @@ func mountAt(root, place, fstype, source string, sbReadOnly bool, attrs uintptr)
 		return fmt.Errorf("open the root %s: %w", root, err)
 	}
 	defer func() { _ = syscall.Close(rootFd) }()
-	target, at, err := walkDir(rootFd, place, 0o755, true)
+	target, at, err := walkDir(rootFd, place, 0o755, true, nil)
 	if err != nil {
 		return err
 	}

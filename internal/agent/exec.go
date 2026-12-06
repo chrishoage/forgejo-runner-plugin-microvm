@@ -19,6 +19,9 @@ import (
 	"time"
 	"unsafe"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	agentv1 "github.com/chrishoage/forgejo-runner-plugin-microvm/internal/gen/runnermicrovm/agent/v1"
 	"github.com/chrishoage/forgejo-runner-plugin-microvm/internal/secret"
 )
@@ -37,6 +40,11 @@ const relayReadSize = 32 << 10
 // / (GST-6), with the image's environment under the request's (GST-4).
 // Cancelling the call kills the command's process group at once (GST-8).
 //
+// An Exec that names a job runs in a fresh mount namespace with the job's
+// private workspace and /tmp, its command born in the job's cgroup; one
+// whose GITHUB_WORKSPACE is not under the job's workspace parent is a start
+// error, naming both.
+//
 // The request is converted at once, and only its conversion is used: its
 // env values are then held as secrets for the whole call (LOG-2).
 func (s *server) Exec(req *agentv1.ExecRequest, stream agentv1.AgentService_ExecServer) error {
@@ -50,10 +58,11 @@ type execRequest struct {
 	env        secret.Env
 	user       string
 	workingDir string
+	jobID      string
 }
 
 func newExecRequest(req *agentv1.ExecRequest) execRequest {
-	return execRequest{argv: req.GetArgv(), env: secret.EnvOf(req.GetEnv()), user: req.GetUser(), workingDir: req.GetWorkingDir()}
+	return execRequest{argv: req.GetArgv(), env: secret.EnvOf(req.GetEnv()), user: req.GetUser(), workingDir: req.GetWorkingDir(), jobID: req.GetJobId()}
 }
 
 // LogValue implements slog.LogValuer: argv[0] and the environment's names,
@@ -70,19 +79,22 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 	sendStartError := func(format string, args ...any) error {
 		return stream.Send(&agentv1.ExecResponse{Event: &agentv1.ExecResponse_StartError{StartError: fmt.Sprintf(format, args...)}})
 	}
-	c, err := prepare(s.root, s.image, req)
-	var cantStart *startError
-	if errors.As(err, &cantStart) {
-		return sendStartError("%v", cantStart.err)
-	}
+	j, done, err := s.jobs.use(req.jobID)
 	if err != nil {
 		return err
 	}
+	defer done()
 
-	// Cancelled with the call, or when the output can't be sent.
+	// Cancelled with the call, when the output can't be sent, or when the
+	// job ends.
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	cmd := c.command(ctx)
+	if j != nil {
+		defer context.AfterFunc(j.ctx, cancel)()
+		if err := j.checkWorkspace(req.env); err != nil {
+			return sendStartError("%v", err)
+		}
+	}
 	// The output pipes are the agent's own, not exec's, so Wait doesn't
 	// close them: the output is read to its end below.
 	stdout, err := newOutput()
@@ -99,9 +111,38 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 	if s.execStdout != nil {
 		s.execStdout(stdout.r)
 	}
-	cmd.Stdout, cmd.Stderr = stdout.w, stderr.w
-	if err := cmd.Start(); err != nil {
-		return sendStartError("%v", err)
+	var cmd *exec.Cmd
+	// The command is resolved and started in the job's mounts, if it has
+	// a job: its working directory and command may be in them.
+	err = s.inJob(j, func() error {
+		c, err := prepare(s.root, s.image, req)
+		if err != nil {
+			return err
+		}
+		cmd = c.command(ctx)
+		cmd.Stdout, cmd.Stderr = stdout.w, stderr.w
+		if j != nil && j.cgroup.fd() >= 0 {
+			// Born in the job's cgroup, never moved there: a process that
+			// forked before its move could escape it.
+			cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, j.cgroup.fd()
+		}
+		if err := cmd.Start(); err != nil {
+			return &startError{err}
+		}
+		return nil
+	})
+	var cantStart *startError
+	var noMounts *jobMountsError
+	switch {
+	case err != nil && j != nil && j.ctx.Err() != nil:
+		// The job ended as the command was starting.
+		return status.Errorf(codes.FailedPrecondition, "job %s has ended", j.id)
+	case errors.As(err, &cantStart):
+		return sendStartError("%v", cantStart.err)
+	case errors.As(err, &noMounts):
+		return sendStartError("%v", noMounts)
+	case err != nil:
+		return err
 	}
 	stdout.closeWriter()
 	stderr.closeWriter()

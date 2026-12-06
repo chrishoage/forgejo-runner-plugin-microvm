@@ -3,7 +3,8 @@
 // Package agentclient is the plugin's side of the agent protocol: it dials a
 // VM's agent over the unix socket libkrun maps to the guest's vsock port,
 // decides readiness, starts a service's VM's service, asks its health, and
-// runs Exec, CopyIn, CopyOut and Flush.
+// runs Exec, CopyIn, CopyOut and Flush, and begins and ends the jobs of a
+// VM that holds several.
 //
 // It is its own package so it can't drift into internal/agent and pull host
 // code toward the guest.
@@ -116,5 +117,20 @@ func (c *Client) CopyOut(ctx context.Context, req *agentv1.CopyOutRequest) (agen
 // once.
 func (c *Client) Flush(ctx context.Context) error {
 	_, err := c.rpc.Flush(ctx, &agentv1.FlushRequest{})
+	return err
+}
+
+// BeginJob begins a job in the VM, whose Execs and copies name it: the
+// agent makes its act path, temp directory, private workspace and /tmp, and
+// cgroup.
+func (c *Client) BeginJob(ctx context.Context, req *agentv1.BeginJobRequest) error {
+	_, err := c.rpc.BeginJob(ctx, req)
+	return err
+}
+
+// EndJob ends job id in the VM: the agent kills its processes, deletes its
+// directories and writes the VM's read-write storage through to the host.
+func (c *Client) EndJob(ctx context.Context, id string) error {
+	_, err := c.rpc.EndJob(ctx, &agentv1.EndJobRequest{JobId: id})
 	return err
 }

@@ -238,7 +238,13 @@ func (j *severalVMs) next(t *testing.T) *jobv1.Event {
 // exec runs argv in VM i with Exec and returns its exit code and output,
 // stdout then stderr.
 func (j *severalVMs) exec(ctx context.Context, i int, argv ...string) (int32, string, error) {
-	stream, err := j.agents[i].Exec(ctx, &agentv1.ExecRequest{Argv: argv})
+	return j.execRequest(ctx, i, &agentv1.ExecRequest{Argv: argv})
+}
+
+// execRequest runs req in VM i, as exec does.
+func (j *severalVMs) execRequest(ctx context.Context, i int, req *agentv1.ExecRequest) (int32, string, error) {
+	argv := req.GetArgv()
+	stream, err := j.agents[i].Exec(ctx, req)
 	if err != nil {
 		return 0, "", err
 	}
