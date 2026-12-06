@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The Shared profiles epic's exit check, with shared-a, whose comment says
+# what both do. This one also checks that shared-a's end kills the process
+# shared-a left behind, while this job and the process it left run on. Run
+# both at once: `just e2e run shared-a & just e2e run shared-b & wait`
+# (docs/development.md, The local harness).
+name: shared-b
+
+on:
+  workflow_dispatch:
+
+jobs:
+  shared-b:
+    runs-on: microvm-shared
+    steps:
+      - run: echo "hello from runner-microvm e2e"
+      - shell: sh -e {0}
+        run: |
+          me=shared-b other=shared-a meet=/var/lib/e2e-shared
+          vm=$(cat /vm-marker 2>/dev/null || cat /proc/sys/kernel/random/boot_id)
+          echo "shared VM: $vm"
+          mkdir -p "$GITHUB_WORKSPACE" "$meet"
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" /tmp; do echo "$me" > "$dir/owner"; done
+          setsid sleep 600 < /dev/null > /dev/null 2>&1 &
+          mine=$!
+          echo "$vm" > "$meet/$me"
+          i=0
+          until [ -e "$meet/$other" ]; do
+            i=$((i + 1)); [ "$i" -lt 1200 ] || { echo "$other never ran beside this job"; exit 1; }
+            sleep 0.1
+          done
+          test "$(cat "$meet/$other")" = "$vm"
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" /tmp; do test "$(cat "$dir/owner")" = "$me"; done
+          test "$(ls -A "${GITHUB_WORKSPACE%/*}")" = "${GITHUB_WORKSPACE##*/}"
+          echo "$me met $other in shared VM $vm, and saw only its own files"
+          # shared-a's leftover dies with shared-a's end; this job's lives.
+          leftover=$(cat "$meet/$other.leftover")
+          i=0
+          while kill -0 "$leftover" 2>/dev/null; do
+            i=$((i + 1)); [ "$i" -lt 1800 ] || { echo "$other's leftover process $leftover outlived its job"; exit 1; }
+            sleep 0.1
+          done
+          kill -0 "$mine"
+          echo "$other's leftover process was killed at its end, and this job's runs on"

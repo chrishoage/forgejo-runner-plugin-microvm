@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The Shared profiles epic's exit check, with shared-b: two jobs from two
+# repositories on the microvm-shared label, whose profile is shared, run at
+# once in one VM. Each writes its own files into its workspace, RUNNER_TEMP
+# and /tmp and sees only its own, and both see the same VM: the marker its
+# image's command writes at boot, where the image has one, else the guest
+# kernel's boot id. They meet in a directory of the VM's they share, so each
+# waits for the other. This one leaves a process behind, which its Remove
+# kills while shared-b still runs; shared-b checks that. Run both at once:
+# `just e2e run shared-a & just e2e run shared-b & wait` (docs/development.md,
+# The local harness).
+name: shared-a
+
+on:
+  workflow_dispatch:
+
+jobs:
+  shared-a:
+    runs-on: microvm-shared
+    steps:
+      - run: echo "hello from runner-microvm e2e"
+      - shell: sh -e {0}
+        run: |
+          me=shared-a other=shared-b meet=/var/lib/e2e-shared
+          vm=$(cat /vm-marker 2>/dev/null || cat /proc/sys/kernel/random/boot_id)
+          echo "shared VM: $vm"
+          mkdir -p "$GITHUB_WORKSPACE" "$meet"
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" /tmp; do echo "$me" > "$dir/owner"; done
+          # A process that leaves its process group, which only the job's
+          # end can kill.
+          setsid sleep 600 < /dev/null > /dev/null 2>&1 &
+          echo $! > "$meet/$me.leftover"
+          echo "$vm" > "$meet/$me"
+          i=0
+          until [ -e "$meet/$other" ]; do
+            i=$((i + 1)); [ "$i" -lt 1200 ] || { echo "$other never ran beside this job"; exit 1; }
+            sleep 0.1
+          done
+          test "$(cat "$meet/$other")" = "$vm"
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" /tmp; do test "$(cat "$dir/owner")" = "$me"; done
+          # The workspace parent holds this job's repository alone.
+          test "$(ls -A "${GITHUB_WORKSPACE%/*}")" = "${GITHUB_WORKSPACE##*/}"
+          echo "$me met $other in shared VM $vm, and saw only its own files"

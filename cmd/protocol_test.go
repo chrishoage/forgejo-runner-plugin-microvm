@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
@@ -26,6 +27,7 @@ import (
 
 	"code.forgejo.org/forgejo/runner/v13/act/model"
 	"code.forgejo.org/forgejo/runner/v13/act/runner"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 	grpclib "google.golang.org/grpc"
@@ -50,11 +52,33 @@ const (
 	bigScratchGiB = 4
 
 	smallProfile = "small"
+
+	// sharedProfile is a shared profile, whose jobs run in one VM of 1
+	// CPU and 512 MiB, booted from the image sharedImage makes, and
+	// sharedLabel the label that names it.
+	sharedProfile = "shared"
+	sharedLabel   = "microvm-shared"
 )
 
 // testProfiles is the profiles section of the plugin's config file.
-var testProfiles = fmt.Sprintf("profiles:\n  %s:\n    cpus: %d\n    memory_mib: %d\n    scratch_gib: %d\n  %s:\n    cpus: 1\n    memory_mib: 256\n    scratch_gib: 2\n",
-	bigProfile, bigCPUs, bigMemoryMiB, bigScratchGiB, smallProfile)
+var testProfiles = fmt.Sprintf("profiles:\n  %s:\n    cpus: %d\n    memory_mib: %d\n    scratch_gib: %d\n  %s:\n    cpus: 1\n    memory_mib: 256\n    scratch_gib: 2\n%s",
+	bigProfile, bigCPUs, bigMemoryMiB, bigScratchGiB, smallProfile, sharedProfileKeys(""))
+
+// sharedProfileKeys is the shared profile's entry in a profiles section,
+// with extra, its further keys, each line indented as a profile key.
+func sharedProfileKeys(extra string) string {
+	return fmt.Sprintf("  %s:\n    cpus: 1\n    memory_mib: 512\n    scratch_gib: 2\n    isolation: none\n    container_command: image\n%s", sharedProfile, extra)
+}
+
+// sharedImage returns the test image, served from the in-process registry,
+// whose command writes /vm-marker, a line unique to the VM's boot, then
+// stays in the foreground, and whose HEALTHCHECK passes once the file is
+// there: on the shared profile, it runs once per VM, at its boot.
+func sharedImage(t *testing.T) string {
+	t.Helper()
+	return serviceImage(t, "shared", `echo "vm-marker:$(cat /proc/sys/kernel/random/uuid)" > /vm-marker
+exec sleep 86400`, &v1.HealthConfig{Test: []string{"CMD-SHELL", "test -e /vm-marker"}, Interval: 200 * time.Millisecond, Retries: 100})
+}
 
 // TestWorkflows is the protocol test: it runs every workflow in
 // e2e/workflows/, one subtest each, through forgejo-runner's own job
@@ -70,7 +94,10 @@ var testProfiles = fmt.Sprintf("profiles:\n  %s:\n    cpus: %d\n    memory_mib: 
 func TestWorkflows(t *testing.T) {
 	t.Parallel()
 	image := readImage(t)
-	labels := map[string]string{"microvm": image, "microvm-big": image + ";profile=" + bigProfile, "microvm-small": image + ";profile=" + smallProfile}
+	labels := map[string]string{
+		"microvm": image, "microvm-big": image + ";profile=" + bigProfile, "microvm-small": image + ";profile=" + smallProfile,
+		sharedLabel: sharedImage(t) + ";profile=" + sharedProfile,
+	}
 	files, err := filepath.Glob(filepath.Join(workflows, "*.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -82,8 +109,15 @@ func TestWorkflows(t *testing.T) {
 	// lib_dir names the dev shell's directory, and the libraries load from
 	// there.
 	wantLibsLoaded(t, p, devLibDir(t))
+	// The workflows on the shared label run at once, after the others:
+	// each waits to meet the others in their shared VM.
+	var shared []string
 	for _, file := range files {
 		name := strings.TrimSuffix(filepath.Base(file), ".yml")
+		if runsOnShared(t, file) {
+			shared = append(shared, file)
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			if other := unmappedLabels(t, file, labels); len(other) > 0 {
 				t.Skipf("runs on %s, which only the harness has", strings.Join(other, ", "))
@@ -99,6 +133,97 @@ func TestWorkflows(t *testing.T) {
 				check(t, log, image)
 			}
 		})
+	}
+	t.Run("shared", func(t *testing.T) {
+		if len(shared) < 2 {
+			t.Fatalf("%d workflows on %s, want at least the two of the shared profile's exit check", len(shared), sharedLabel)
+		}
+		wantSharedRun(t, runAtOnce(t, p, shared, labels))
+	})
+}
+
+// runsOnShared reports whether a job of the workflow file runs on the
+// shared label.
+func runsOnShared(t *testing.T, file string) bool {
+	t.Helper()
+	for _, job := range readWorkflow(t, file).Jobs {
+		if slices.Contains(job.RunsOn(), sharedLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+// runAtOnce runs every workflow file on p at once, and returns each one's
+// job log, by its file, failing t unless each succeeds.
+func runAtOnce(t *testing.T, p *plugin, files []string, labels map[string]string) map[string]string {
+	t.Helper()
+	logs := map[string]*syncBuffer{}
+	runs := map[string]func(context.Context) error{}
+	for _, file := range files {
+		logs[file] = &syncBuffer{}
+		runs[file] = planExecutor(t, p, file, labels, logs[file])
+		t.Cleanup(func() { logIfFailed(t, filepath.Base(file)+"'s job log", logs[file]) })
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	errs := make(chan error, len(files))
+	for file, run := range runs {
+		go func() {
+			if err := run(ctx); err != nil {
+				errs <- fmt.Errorf("%s: %w", filepath.Base(file), err)
+				return
+			}
+			errs <- nil
+		}()
+	}
+	for range files {
+		if err := <-errs; err != nil {
+			t.Errorf("the workflow failed: %v", err)
+		}
+	}
+	out := map[string]string{}
+	for file, log := range logs {
+		out[file] = log.String()
+	}
+	return out
+}
+
+// sharedVMLine is the line each shared workflow prints naming its VM: the
+// marker its image's command wrote at boot.
+var sharedVMLine = regexp.MustCompile(`shared VM: (vm-marker:[0-9a-f-]+)`)
+
+// wantSharedRun checks the job logs of the shared profile's workflows, run
+// at once: each shows its first step's output and that it met the others
+// in its VM and saw only its own files, all name one VM, which one boot
+// made, and shared-b saw shared-a's leftover process killed at shared-a's
+// end, its own living on.
+func wantSharedRun(t *testing.T, logs map[string]string) {
+	t.Helper()
+	vms := map[string]bool{}
+	boots := 0
+	for file, log := range logs {
+		name := strings.TrimSuffix(filepath.Base(file), ".yml")
+		for _, want := range []string{stepOut, name + " met ", "and saw only its own files"} {
+			if !strings.Contains(log, want) {
+				t.Errorf("%s's job log does not show %q", name, want)
+			}
+		}
+		m := sharedVMLine.FindStringSubmatch(log)
+		if m == nil {
+			t.Errorf("%s's job log names no VM marker", name)
+			continue
+		}
+		vms[m[1]] = true
+		if strings.Contains(log, "booting shared VM "+sharedProfile) {
+			boots++
+		}
+		if name == "shared-b" && !strings.Contains(log, "shared-a's leftover process was killed at its end, and this job's runs on") {
+			t.Errorf("shared-b's job log does not show shared-a's leftover process killed")
+		}
+	}
+	if len(vms) != 1 || boots != 1 {
+		t.Errorf("the shared workflows ran in VMs %v, after %d boots; want one VM, one boot", slices.Collect(maps.Keys(vms)), boots)
 	}
 }
 
@@ -348,6 +473,15 @@ func planExecutor(t *testing.T, p *plugin, workflow string, images map[string]st
 	}
 	name := strings.TrimSuffix(filepath.Base(workflow), ".yml")
 	repo := jobRepo(t, name)
+	// The work directory is the job's repository, and so its
+	// GITHUB_WORKSPACE, which on the shared profile must be under its
+	// workdir_parent: there it is the runner daemon's own,
+	// /workspace/<owner>/<repository>, which the guest sees and the host
+	// doesn't have, as the daemon's.
+	workdir := repo.dir
+	if runsOnShared(t, workflow) {
+		workdir = "/workspace/" + repo.name
+	}
 	event := map[string]any{}
 	if inputs := workflowInputs[name]; inputs != nil {
 		event["inputs"] = inputs
@@ -361,7 +495,7 @@ func planExecutor(t *testing.T, p *plugin, workflow string, images map[string]st
 	r, err := runner.New(&runner.Config{
 		JobLoggerLevel:       &level,
 		EventJSON:            string(eventJSON),
-		Workdir:              repo.dir,
+		Workdir:              workdir,
 		EventName:            "workflow_dispatch",
 		LogOutput:            true,
 		ContainerMaxLifetime: 10 * time.Minute,
