@@ -90,7 +90,7 @@ func (x HealthResponse_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HealthResponse_State.Descriptor instead.
 func (HealthResponse_State) EnumDescriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{13, 0}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{17, 0}
 }
 
 type PingRequest struct {
@@ -263,7 +263,13 @@ type ExecRequest struct {
 	User string `protobuf:"bytes,3,opt,name=user,proto3" json:"user,omitempty"`
 	// Empty: the image's working directory, else `/`. A missing one is created,
 	// owned by the exec user (GST-6).
-	WorkingDir    string `protobuf:"bytes,4,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
+	WorkingDir string `protobuf:"bytes,4,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
+	// The job the Exec belongs to, which BeginJob began; empty: none. The
+	// command then runs in a fresh mount namespace with the job's private
+	// workspace over its workspace parent and its private /tmp over /tmp,
+	// and is born in the job's cgroup. An env whose GITHUB_WORKSPACE is not
+	// under the job's workspace parent is a start error, naming both.
+	JobId         string `protobuf:"bytes,5,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -322,6 +328,13 @@ func (x *ExecRequest) GetUser() string {
 func (x *ExecRequest) GetWorkingDir() string {
 	if x != nil {
 		return x.WorkingDir
+	}
+	return ""
+}
+
+func (x *ExecRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
 	}
 	return ""
 }
@@ -454,7 +467,10 @@ type CopyInRequest struct {
 	// only. It and its missing parents are created (GST-10).
 	Destination string `protobuf:"bytes,1,opt,name=destination,proto3" json:"destination,omitempty"`
 	// The next chunk of the tar archive. An empty archive sends no chunk.
-	Chunk         []byte `protobuf:"bytes,2,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	Chunk []byte `protobuf:"bytes,2,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	// The job the copy belongs to, set in the first request only; empty:
+	// none. The copy then sees the job's mounts, as the job's Execs do.
+	JobId         string `protobuf:"bytes,3,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -503,6 +519,13 @@ func (x *CopyInRequest) GetChunk() []byte {
 	return nil
 }
 
+func (x *CopyInRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
 type CopyInResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -543,7 +566,10 @@ type CopyOutRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The absolute guest path to archive. A missing path returns an empty tar
 	// (GST-11).
-	Path          string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	// The job the copy belongs to; empty: none. The copy then sees the job's
+	// mounts, as the job's Execs do.
+	JobId         string `protobuf:"bytes,2,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -581,6 +607,13 @@ func (*CopyOutRequest) Descriptor() ([]byte, []int) {
 func (x *CopyOutRequest) GetPath() string {
 	if x != nil {
 		return x.Path
+	}
+	return ""
+}
+
+func (x *CopyOutRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
 	}
 	return ""
 }
@@ -703,6 +736,201 @@ func (*FlushResponse) Descriptor() ([]byte, []int) {
 	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{11}
 }
 
+type BeginJobRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The job's id: 1 to 64 of A-Z, a-z, 0-9, - and _. It names the job's
+	// cgroup and private directories in the guest.
+	JobId string `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	// The job's act path and temp directory, which Create returned to the
+	// runner. Neither may exist yet.
+	ActPath string `protobuf:"bytes,2,opt,name=act_path,json=actPath,proto3" json:"act_path,omitempty"`
+	TempDir string `protobuf:"bytes,3,opt,name=temp_dir,json=tempDir,proto3" json:"temp_dir,omitempty"`
+	// The workspace parent: the runner's container.workdir_parent, under
+	// which the runner puts every job's GITHUB_WORKSPACE.
+	//
+	// The three are absolute, clean guest paths other than /, and no two of
+	// them, /tmp and the agent's own /.runner-microvm may be one at or under
+	// another: the job's calls see the workspace parent and /tmp private, and
+	// EndJob deletes the act path and temp directory.
+	WorkdirParent string `protobuf:"bytes,4,opt,name=workdir_parent,json=workdirParent,proto3" json:"workdir_parent,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginJobRequest) Reset() {
+	*x = BeginJobRequest{}
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginJobRequest) ProtoMessage() {}
+
+func (x *BeginJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginJobRequest.ProtoReflect.Descriptor instead.
+func (*BeginJobRequest) Descriptor() ([]byte, []int) {
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *BeginJobRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *BeginJobRequest) GetActPath() string {
+	if x != nil {
+		return x.ActPath
+	}
+	return ""
+}
+
+func (x *BeginJobRequest) GetTempDir() string {
+	if x != nil {
+		return x.TempDir
+	}
+	return ""
+}
+
+func (x *BeginJobRequest) GetWorkdirParent() string {
+	if x != nil {
+		return x.WorkdirParent
+	}
+	return ""
+}
+
+type BeginJobResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginJobResponse) Reset() {
+	*x = BeginJobResponse{}
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginJobResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginJobResponse) ProtoMessage() {}
+
+func (x *BeginJobResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginJobResponse.ProtoReflect.Descriptor instead.
+func (*BeginJobResponse) Descriptor() ([]byte, []int) {
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+}
+
+type EndJobRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndJobRequest) Reset() {
+	*x = EndJobRequest{}
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndJobRequest) ProtoMessage() {}
+
+func (x *EndJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndJobRequest.ProtoReflect.Descriptor instead.
+func (*EndJobRequest) Descriptor() ([]byte, []int) {
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *EndJobRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+type EndJobResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndJobResponse) Reset() {
+	*x = EndJobResponse{}
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndJobResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndJobResponse) ProtoMessage() {}
+
+func (x *EndJobResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndJobResponse.ProtoReflect.Descriptor instead.
+func (*EndJobResponse) Descriptor() ([]byte, []int) {
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+}
+
 type HealthRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -711,7 +939,7 @@ type HealthRequest struct {
 
 func (x *HealthRequest) Reset() {
 	*x = HealthRequest{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -723,7 +951,7 @@ func (x *HealthRequest) String() string {
 func (*HealthRequest) ProtoMessage() {}
 
 func (x *HealthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -736,7 +964,7 @@ func (x *HealthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthRequest.ProtoReflect.Descriptor instead.
 func (*HealthRequest) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{12}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{16}
 }
 
 type HealthResponse struct {
@@ -753,7 +981,7 @@ type HealthResponse struct {
 
 func (x *HealthResponse) Reset() {
 	*x = HealthResponse{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -765,7 +993,7 @@ func (x *HealthResponse) String() string {
 func (*HealthResponse) ProtoMessage() {}
 
 func (x *HealthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -778,7 +1006,7 @@ func (x *HealthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthResponse.ProtoReflect.Descriptor instead.
 func (*HealthResponse) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HealthResponse) GetState() HealthResponse_State {
@@ -864,7 +1092,7 @@ type BootConfig struct {
 
 func (x *BootConfig) Reset() {
 	*x = BootConfig{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -876,7 +1104,7 @@ func (x *BootConfig) String() string {
 func (*BootConfig) ProtoMessage() {}
 
 func (x *BootConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -889,7 +1117,7 @@ func (x *BootConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootConfig.ProtoReflect.Descriptor instead.
 func (*BootConfig) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *BootConfig) GetLayerDir() string {
@@ -1020,7 +1248,7 @@ type Service struct {
 
 func (x *Service) Reset() {
 	*x = Service{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1032,7 +1260,7 @@ func (x *Service) String() string {
 func (*Service) ProtoMessage() {}
 
 func (x *Service) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1045,7 +1273,7 @@ func (x *Service) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Service.ProtoReflect.Descriptor instead.
 func (*Service) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *Service) GetArgv() []string {
@@ -1092,7 +1320,7 @@ type Healthcheck struct {
 
 func (x *Healthcheck) Reset() {
 	*x = Healthcheck{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1104,7 +1332,7 @@ func (x *Healthcheck) String() string {
 func (*Healthcheck) ProtoMessage() {}
 
 func (x *Healthcheck) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1117,7 +1345,7 @@ func (x *Healthcheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Healthcheck.ProtoReflect.Descriptor instead.
 func (*Healthcheck) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{16}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *Healthcheck) GetTest() []string {
@@ -1177,7 +1405,7 @@ type GuestDir struct {
 
 func (x *GuestDir) Reset() {
 	*x = GuestDir{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1189,7 +1417,7 @@ func (x *GuestDir) String() string {
 func (*GuestDir) ProtoMessage() {}
 
 func (x *GuestDir) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1202,7 +1430,7 @@ func (x *GuestDir) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestDir.ProtoReflect.Descriptor instead.
 func (*GuestDir) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{17}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GuestDir) GetPath() string {
@@ -1234,7 +1462,7 @@ type Host struct {
 
 func (x *Host) Reset() {
 	*x = Host{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1246,7 +1474,7 @@ func (x *Host) String() string {
 func (*Host) ProtoMessage() {}
 
 func (x *Host) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1259,7 +1487,7 @@ func (x *Host) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Host.ProtoReflect.Descriptor instead.
 func (*Host) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{18}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *Host) GetName() string {
@@ -1292,7 +1520,7 @@ type Mount struct {
 
 func (x *Mount) Reset() {
 	*x = Mount{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1304,7 +1532,7 @@ func (x *Mount) String() string {
 func (*Mount) ProtoMessage() {}
 
 func (x *Mount) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1317,7 +1545,7 @@ func (x *Mount) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Mount.ProtoReflect.Descriptor instead.
 func (*Mount) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{19}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Mount) GetTag() string {
@@ -1359,7 +1587,7 @@ type Disk struct {
 
 func (x *Disk) Reset() {
 	*x = Disk{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1371,7 +1599,7 @@ func (x *Disk) String() string {
 func (*Disk) ProtoMessage() {}
 
 func (x *Disk) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1384,7 +1612,7 @@ func (x *Disk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Disk.ProtoReflect.Descriptor instead.
 func (*Disk) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{20}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Disk) GetBlockId() string {
@@ -1427,7 +1655,7 @@ type Network struct {
 
 func (x *Network) Reset() {
 	*x = Network{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1439,7 +1667,7 @@ func (x *Network) String() string {
 func (*Network) ProtoMessage() {}
 
 func (x *Network) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1452,7 +1680,7 @@ func (x *Network) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Network.ProtoReflect.Descriptor instead.
 func (*Network) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{21}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *Network) GetAddress() string {
@@ -1500,7 +1728,7 @@ type Image struct {
 
 func (x *Image) Reset() {
 	*x = Image{}
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1512,7 +1740,7 @@ func (x *Image) String() string {
 func (*Image) ProtoMessage() {}
 
 func (x *Image) ProtoReflect() protoreflect.Message {
-	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_runnermicrovm_agent_v1_agent_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1525,7 +1753,7 @@ func (x *Image) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Image.ProtoReflect.Descriptor instead.
 func (*Image) Descriptor() ([]byte, []int) {
-	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{22}
+	return file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *Image) GetEnv() []string {
@@ -1568,13 +1796,14 @@ const file_runnermicrovm_agent_v1_agent_proto_rawDesc = "" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x16\n" +
-	"\x14StartServiceResponse\"\xce\x01\n" +
+	"\x14StartServiceResponse\"\xe5\x01\n" +
 	"\vExecRequest\x12\x12\n" +
 	"\x04argv\x18\x01 \x03(\tR\x04argv\x12>\n" +
 	"\x03env\x18\x02 \x03(\v2,.runnermicrovm.agent.v1.ExecRequest.EnvEntryR\x03env\x12\x12\n" +
 	"\x04user\x18\x03 \x01(\tR\x04user\x12\x1f\n" +
 	"\vworking_dir\x18\x04 \x01(\tR\n" +
-	"workingDir\x1a6\n" +
+	"workingDir\x12\x15\n" +
+	"\x06job_id\x18\x05 \x01(\tR\x05jobId\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8d\x01\n" +
@@ -1584,17 +1813,28 @@ const file_runnermicrovm_agent_v1_agent_proto_rawDesc = "" +
 	"\texit_code\x18\x03 \x01(\x05H\x00R\bexitCode\x12!\n" +
 	"\vstart_error\x18\x04 \x01(\tH\x00R\n" +
 	"startErrorB\a\n" +
-	"\x05event\"G\n" +
+	"\x05event\"^\n" +
 	"\rCopyInRequest\x12 \n" +
 	"\vdestination\x18\x01 \x01(\tR\vdestination\x12\x14\n" +
-	"\x05chunk\x18\x02 \x01(\fR\x05chunk\"\x10\n" +
-	"\x0eCopyInResponse\"$\n" +
+	"\x05chunk\x18\x02 \x01(\fR\x05chunk\x12\x15\n" +
+	"\x06job_id\x18\x03 \x01(\tR\x05jobId\"\x10\n" +
+	"\x0eCopyInResponse\";\n" +
 	"\x0eCopyOutRequest\x12\x12\n" +
-	"\x04path\x18\x01 \x01(\tR\x04path\"'\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x15\n" +
+	"\x06job_id\x18\x02 \x01(\tR\x05jobId\"'\n" +
 	"\x0fCopyOutResponse\x12\x14\n" +
 	"\x05chunk\x18\x01 \x01(\fR\x05chunk\"\x0e\n" +
 	"\fFlushRequest\"\x0f\n" +
-	"\rFlushResponse\"\x0f\n" +
+	"\rFlushResponse\"\x85\x01\n" +
+	"\x0fBeginJobRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x19\n" +
+	"\bact_path\x18\x02 \x01(\tR\aactPath\x12\x19\n" +
+	"\btemp_dir\x18\x03 \x01(\tR\atempDir\x12%\n" +
+	"\x0eworkdir_parent\x18\x04 \x01(\tR\rworkdirParent\"\x12\n" +
+	"\x10BeginJobResponse\"&\n" +
+	"\rEndJobRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\x10\n" +
+	"\x0eEndJobResponse\"\x0f\n" +
 	"\rHealthRequest\"\xd8\x01\n" +
 	"\x0eHealthResponse\x12B\n" +
 	"\x05state\x18\x01 \x01(\x0e2,.runnermicrovm.agent.v1.HealthResponse.StateR\x05state\x12\x16\n" +
@@ -1661,7 +1901,7 @@ const file_runnermicrovm_agent_v1_agent_proto_rawDesc = "" +
 	"\x04user\x18\x02 \x01(\tR\x04user\x12\x1f\n" +
 	"\vworking_dir\x18\x03 \x01(\tR\n" +
 	"workingDir\x12!\n" +
-	"\fdefault_path\x18\x04 \x01(\tR\vdefaultPath2\x89\x05\n" +
+	"\fdefault_path\x18\x04 \x01(\tR\vdefaultPath2\xc1\x06\n" +
 	"\fAgentService\x12Q\n" +
 	"\x04Ping\x12#.runnermicrovm.agent.v1.PingRequest\x1a$.runnermicrovm.agent.v1.PingResponse\x12i\n" +
 	"\fStartService\x12+.runnermicrovm.agent.v1.StartServiceRequest\x1a,.runnermicrovm.agent.v1.StartServiceResponse\x12S\n" +
@@ -1669,7 +1909,9 @@ const file_runnermicrovm_agent_v1_agent_proto_rawDesc = "" +
 	"\x06CopyIn\x12%.runnermicrovm.agent.v1.CopyInRequest\x1a&.runnermicrovm.agent.v1.CopyInResponse(\x01\x12\\\n" +
 	"\aCopyOut\x12&.runnermicrovm.agent.v1.CopyOutRequest\x1a'.runnermicrovm.agent.v1.CopyOutResponse0\x01\x12T\n" +
 	"\x05Flush\x12$.runnermicrovm.agent.v1.FlushRequest\x1a%.runnermicrovm.agent.v1.FlushResponse\x12W\n" +
-	"\x06Health\x12%.runnermicrovm.agent.v1.HealthRequest\x1a&.runnermicrovm.agent.v1.HealthResponseB\x83\x02\n" +
+	"\x06Health\x12%.runnermicrovm.agent.v1.HealthRequest\x1a&.runnermicrovm.agent.v1.HealthResponse\x12]\n" +
+	"\bBeginJob\x12'.runnermicrovm.agent.v1.BeginJobRequest\x1a(.runnermicrovm.agent.v1.BeginJobResponse\x12W\n" +
+	"\x06EndJob\x12%.runnermicrovm.agent.v1.EndJobRequest\x1a&.runnermicrovm.agent.v1.EndJobResponseB\x83\x02\n" +
 	"\x1acom.runnermicrovm.agent.v1B\n" +
 	"AgentProtoP\x01Z_github.com/chrishoage/forgejo-runner-plugin-microvm/internal/gen/runnermicrovm/agent/v1;agentv1\xa2\x02\x03RAX\xaa\x02\x16Runnermicrovm.Agent.V1\xca\x02\x16Runnermicrovm\\Agent\\V1\xe2\x02\"Runnermicrovm\\Agent\\V1\\GPBMetadata\xea\x02\x18Runnermicrovm::Agent::V1b\x06proto3"
 
@@ -1686,7 +1928,7 @@ func file_runnermicrovm_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_runnermicrovm_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_runnermicrovm_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_runnermicrovm_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
 var file_runnermicrovm_agent_v1_agent_proto_goTypes = []any{
 	(HealthResponse_State)(0),    // 0: runnermicrovm.agent.v1.HealthResponse.State
 	(*PingRequest)(nil),          // 1: runnermicrovm.agent.v1.PingRequest
@@ -1701,53 +1943,61 @@ var file_runnermicrovm_agent_v1_agent_proto_goTypes = []any{
 	(*CopyOutResponse)(nil),      // 10: runnermicrovm.agent.v1.CopyOutResponse
 	(*FlushRequest)(nil),         // 11: runnermicrovm.agent.v1.FlushRequest
 	(*FlushResponse)(nil),        // 12: runnermicrovm.agent.v1.FlushResponse
-	(*HealthRequest)(nil),        // 13: runnermicrovm.agent.v1.HealthRequest
-	(*HealthResponse)(nil),       // 14: runnermicrovm.agent.v1.HealthResponse
-	(*BootConfig)(nil),           // 15: runnermicrovm.agent.v1.BootConfig
-	(*Service)(nil),              // 16: runnermicrovm.agent.v1.Service
-	(*Healthcheck)(nil),          // 17: runnermicrovm.agent.v1.Healthcheck
-	(*GuestDir)(nil),             // 18: runnermicrovm.agent.v1.GuestDir
-	(*Host)(nil),                 // 19: runnermicrovm.agent.v1.Host
-	(*Mount)(nil),                // 20: runnermicrovm.agent.v1.Mount
-	(*Disk)(nil),                 // 21: runnermicrovm.agent.v1.Disk
-	(*Network)(nil),              // 22: runnermicrovm.agent.v1.Network
-	(*Image)(nil),                // 23: runnermicrovm.agent.v1.Image
-	nil,                          // 24: runnermicrovm.agent.v1.StartServiceRequest.EnvEntry
-	nil,                          // 25: runnermicrovm.agent.v1.ExecRequest.EnvEntry
-	(*durationpb.Duration)(nil),  // 26: google.protobuf.Duration
+	(*BeginJobRequest)(nil),      // 13: runnermicrovm.agent.v1.BeginJobRequest
+	(*BeginJobResponse)(nil),     // 14: runnermicrovm.agent.v1.BeginJobResponse
+	(*EndJobRequest)(nil),        // 15: runnermicrovm.agent.v1.EndJobRequest
+	(*EndJobResponse)(nil),       // 16: runnermicrovm.agent.v1.EndJobResponse
+	(*HealthRequest)(nil),        // 17: runnermicrovm.agent.v1.HealthRequest
+	(*HealthResponse)(nil),       // 18: runnermicrovm.agent.v1.HealthResponse
+	(*BootConfig)(nil),           // 19: runnermicrovm.agent.v1.BootConfig
+	(*Service)(nil),              // 20: runnermicrovm.agent.v1.Service
+	(*Healthcheck)(nil),          // 21: runnermicrovm.agent.v1.Healthcheck
+	(*GuestDir)(nil),             // 22: runnermicrovm.agent.v1.GuestDir
+	(*Host)(nil),                 // 23: runnermicrovm.agent.v1.Host
+	(*Mount)(nil),                // 24: runnermicrovm.agent.v1.Mount
+	(*Disk)(nil),                 // 25: runnermicrovm.agent.v1.Disk
+	(*Network)(nil),              // 26: runnermicrovm.agent.v1.Network
+	(*Image)(nil),                // 27: runnermicrovm.agent.v1.Image
+	nil,                          // 28: runnermicrovm.agent.v1.StartServiceRequest.EnvEntry
+	nil,                          // 29: runnermicrovm.agent.v1.ExecRequest.EnvEntry
+	(*durationpb.Duration)(nil),  // 30: google.protobuf.Duration
 }
 var file_runnermicrovm_agent_v1_agent_proto_depIdxs = []int32{
-	24, // 0: runnermicrovm.agent.v1.StartServiceRequest.env:type_name -> runnermicrovm.agent.v1.StartServiceRequest.EnvEntry
-	25, // 1: runnermicrovm.agent.v1.ExecRequest.env:type_name -> runnermicrovm.agent.v1.ExecRequest.EnvEntry
+	28, // 0: runnermicrovm.agent.v1.StartServiceRequest.env:type_name -> runnermicrovm.agent.v1.StartServiceRequest.EnvEntry
+	29, // 1: runnermicrovm.agent.v1.ExecRequest.env:type_name -> runnermicrovm.agent.v1.ExecRequest.EnvEntry
 	0,  // 2: runnermicrovm.agent.v1.HealthResponse.state:type_name -> runnermicrovm.agent.v1.HealthResponse.State
-	20, // 3: runnermicrovm.agent.v1.BootConfig.mounts:type_name -> runnermicrovm.agent.v1.Mount
-	21, // 4: runnermicrovm.agent.v1.BootConfig.disks:type_name -> runnermicrovm.agent.v1.Disk
-	22, // 5: runnermicrovm.agent.v1.BootConfig.network:type_name -> runnermicrovm.agent.v1.Network
-	23, // 6: runnermicrovm.agent.v1.BootConfig.image:type_name -> runnermicrovm.agent.v1.Image
-	19, // 7: runnermicrovm.agent.v1.BootConfig.hosts:type_name -> runnermicrovm.agent.v1.Host
-	18, // 8: runnermicrovm.agent.v1.BootConfig.guest_dirs:type_name -> runnermicrovm.agent.v1.GuestDir
-	16, // 9: runnermicrovm.agent.v1.BootConfig.service:type_name -> runnermicrovm.agent.v1.Service
-	17, // 10: runnermicrovm.agent.v1.Service.healthcheck:type_name -> runnermicrovm.agent.v1.Healthcheck
-	26, // 11: runnermicrovm.agent.v1.Healthcheck.interval:type_name -> google.protobuf.Duration
-	26, // 12: runnermicrovm.agent.v1.Healthcheck.timeout:type_name -> google.protobuf.Duration
-	26, // 13: runnermicrovm.agent.v1.Healthcheck.start_period:type_name -> google.protobuf.Duration
-	26, // 14: runnermicrovm.agent.v1.Healthcheck.start_interval:type_name -> google.protobuf.Duration
+	24, // 3: runnermicrovm.agent.v1.BootConfig.mounts:type_name -> runnermicrovm.agent.v1.Mount
+	25, // 4: runnermicrovm.agent.v1.BootConfig.disks:type_name -> runnermicrovm.agent.v1.Disk
+	26, // 5: runnermicrovm.agent.v1.BootConfig.network:type_name -> runnermicrovm.agent.v1.Network
+	27, // 6: runnermicrovm.agent.v1.BootConfig.image:type_name -> runnermicrovm.agent.v1.Image
+	23, // 7: runnermicrovm.agent.v1.BootConfig.hosts:type_name -> runnermicrovm.agent.v1.Host
+	22, // 8: runnermicrovm.agent.v1.BootConfig.guest_dirs:type_name -> runnermicrovm.agent.v1.GuestDir
+	20, // 9: runnermicrovm.agent.v1.BootConfig.service:type_name -> runnermicrovm.agent.v1.Service
+	21, // 10: runnermicrovm.agent.v1.Service.healthcheck:type_name -> runnermicrovm.agent.v1.Healthcheck
+	30, // 11: runnermicrovm.agent.v1.Healthcheck.interval:type_name -> google.protobuf.Duration
+	30, // 12: runnermicrovm.agent.v1.Healthcheck.timeout:type_name -> google.protobuf.Duration
+	30, // 13: runnermicrovm.agent.v1.Healthcheck.start_period:type_name -> google.protobuf.Duration
+	30, // 14: runnermicrovm.agent.v1.Healthcheck.start_interval:type_name -> google.protobuf.Duration
 	1,  // 15: runnermicrovm.agent.v1.AgentService.Ping:input_type -> runnermicrovm.agent.v1.PingRequest
 	3,  // 16: runnermicrovm.agent.v1.AgentService.StartService:input_type -> runnermicrovm.agent.v1.StartServiceRequest
 	5,  // 17: runnermicrovm.agent.v1.AgentService.Exec:input_type -> runnermicrovm.agent.v1.ExecRequest
 	7,  // 18: runnermicrovm.agent.v1.AgentService.CopyIn:input_type -> runnermicrovm.agent.v1.CopyInRequest
 	9,  // 19: runnermicrovm.agent.v1.AgentService.CopyOut:input_type -> runnermicrovm.agent.v1.CopyOutRequest
 	11, // 20: runnermicrovm.agent.v1.AgentService.Flush:input_type -> runnermicrovm.agent.v1.FlushRequest
-	13, // 21: runnermicrovm.agent.v1.AgentService.Health:input_type -> runnermicrovm.agent.v1.HealthRequest
-	2,  // 22: runnermicrovm.agent.v1.AgentService.Ping:output_type -> runnermicrovm.agent.v1.PingResponse
-	4,  // 23: runnermicrovm.agent.v1.AgentService.StartService:output_type -> runnermicrovm.agent.v1.StartServiceResponse
-	6,  // 24: runnermicrovm.agent.v1.AgentService.Exec:output_type -> runnermicrovm.agent.v1.ExecResponse
-	8,  // 25: runnermicrovm.agent.v1.AgentService.CopyIn:output_type -> runnermicrovm.agent.v1.CopyInResponse
-	10, // 26: runnermicrovm.agent.v1.AgentService.CopyOut:output_type -> runnermicrovm.agent.v1.CopyOutResponse
-	12, // 27: runnermicrovm.agent.v1.AgentService.Flush:output_type -> runnermicrovm.agent.v1.FlushResponse
-	14, // 28: runnermicrovm.agent.v1.AgentService.Health:output_type -> runnermicrovm.agent.v1.HealthResponse
-	22, // [22:29] is the sub-list for method output_type
-	15, // [15:22] is the sub-list for method input_type
+	17, // 21: runnermicrovm.agent.v1.AgentService.Health:input_type -> runnermicrovm.agent.v1.HealthRequest
+	13, // 22: runnermicrovm.agent.v1.AgentService.BeginJob:input_type -> runnermicrovm.agent.v1.BeginJobRequest
+	15, // 23: runnermicrovm.agent.v1.AgentService.EndJob:input_type -> runnermicrovm.agent.v1.EndJobRequest
+	2,  // 24: runnermicrovm.agent.v1.AgentService.Ping:output_type -> runnermicrovm.agent.v1.PingResponse
+	4,  // 25: runnermicrovm.agent.v1.AgentService.StartService:output_type -> runnermicrovm.agent.v1.StartServiceResponse
+	6,  // 26: runnermicrovm.agent.v1.AgentService.Exec:output_type -> runnermicrovm.agent.v1.ExecResponse
+	8,  // 27: runnermicrovm.agent.v1.AgentService.CopyIn:output_type -> runnermicrovm.agent.v1.CopyInResponse
+	10, // 28: runnermicrovm.agent.v1.AgentService.CopyOut:output_type -> runnermicrovm.agent.v1.CopyOutResponse
+	12, // 29: runnermicrovm.agent.v1.AgentService.Flush:output_type -> runnermicrovm.agent.v1.FlushResponse
+	18, // 30: runnermicrovm.agent.v1.AgentService.Health:output_type -> runnermicrovm.agent.v1.HealthResponse
+	14, // 31: runnermicrovm.agent.v1.AgentService.BeginJob:output_type -> runnermicrovm.agent.v1.BeginJobResponse
+	16, // 32: runnermicrovm.agent.v1.AgentService.EndJob:output_type -> runnermicrovm.agent.v1.EndJobResponse
+	24, // [24:33] is the sub-list for method output_type
+	15, // [15:24] is the sub-list for method input_type
 	15, // [15:15] is the sub-list for extension type_name
 	15, // [15:15] is the sub-list for extension extendee
 	0,  // [0:15] is the sub-list for field type_name
@@ -1770,7 +2020,7 @@ func file_runnermicrovm_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_runnermicrovm_agent_v1_agent_proto_rawDesc), len(file_runnermicrovm_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   25,
+			NumMessages:   29,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

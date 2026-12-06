@@ -30,16 +30,17 @@ func (kernel) makeDir(root, guestPath string, mode uint32) (string, error) {
 		return "", fmt.Errorf("directory %s: open the root %s: %w", guestPath, root, err)
 	}
 	defer func() { _ = syscall.Close(rootFd) }()
-	place, err := makeDirIn(rootFd, guestPath, mode)
+	place, err := makeDirIn(rootFd, guestPath, mode, nil)
 	if err != nil {
 		return "", fmt.Errorf("directory %s: %w", guestPath, err)
 	}
 	return place, nil
 }
 
-// makeDirIn is makeDir in the directory rootFd.
-func makeDirIn(rootFd int, p string, mode uint32) (string, error) {
-	fd, place, err := walkDir(rootFd, p, mode, false)
+// makeDirIn is makeDir in the directory rootFd; made, when set, is told
+// where each directory it creates lands, as it creates it.
+func makeDirIn(rootFd int, p string, mode uint32, made func(place string)) (string, error) {
+	fd, place, err := walkDir(rootFd, p, mode, false, made)
 	if fd >= 0 {
 		_ = syscall.Close(fd)
 	}
@@ -57,8 +58,10 @@ func makeDirIn(rootFd int, p string, mode uint32) (string, error) {
 // directory above the last part is an error naming it; at the last part it
 // is an error too when strict, and otherwise left alone, with no
 // descriptor (-1) and no error. A directory that lands in /proc, /sys or
-// /dev, or would be created there, is an error naming where.
-func walkDir(rootFd int, p string, mode uint32, strict bool) (int, string, error) {
+// /dev, or would be created there, is an error naming where. made, when
+// set, is told where each directory the walk creates lands, parents first,
+// also when the walk fails later.
+func walkDir(rootFd int, p string, mode uint32, strict bool, made func(place string)) (int, string, error) {
 	parts := pathParts(p)
 	parent := rootFd
 	closeParent := func() {
@@ -93,7 +96,11 @@ func walkDir(rootFd int, p string, mode uint32, strict bool) (int, string, error
 				i = 0
 				continue
 			}
-			if err := createIn(rootFd, parent, parts[i], last, mode); err != nil {
+			at, err := createIn(rootFd, parent, parts[i], last, mode)
+			if at != "" && made != nil {
+				made(at)
+			}
+			if err != nil {
 				return -1, "", err
 			}
 			// Open what was just made on the next turn.
@@ -145,28 +152,29 @@ func walkDir(rootFd int, p string, mode uint32, strict bool) (int, string, error
 
 // createIn creates name in the directory parent, root-owned: with mode when
 // it is the last part, else 0755. It refuses when parent lands in /proc,
-// /sys or /dev. Its errors name where it creates.
-func createIn(rootFd, parent int, name string, last bool, mode uint32) error {
+// /sys or /dev, and returns where it landed. Its errors name where it
+// creates; one after the directory is made returns where it landed too.
+func createIn(rootFd, parent int, name string, last bool, mode uint32) (string, error) {
 	dir, err := placeOf(rootFd, parent)
 	if err != nil {
-		return err
+		return "", err
 	}
 	at := strings.TrimSuffix(dir, "/") + "/" + name
 	if api, ok := inAPIMount(at); ok {
-		return fmt.Errorf("lands at %s, in %s", at, api)
+		return "", fmt.Errorf("lands at %s, in %s", at, api)
 	}
 	if !last {
 		mode = 0o755
 	}
 	if err := syscall.Mkdirat(parent, name, 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", at, err)
+		return "", fmt.Errorf("create %s: %w", at, err)
 	}
 	// Set explicitly, so the umask can't drop a bit such as the temp
 	// directory's sticky bit.
 	if err := syscall.Fchmodat(parent, name, mode, 0); err != nil {
-		return fmt.Errorf("create %s: chmod %o: %w", at, mode, err)
+		return at, fmt.Errorf("create %s: chmod %o: %w", at, mode, err)
 	}
-	return nil
+	return at, nil
 }
 
 // placeOf returns where the directory fd is in the directory rootFd, "/"

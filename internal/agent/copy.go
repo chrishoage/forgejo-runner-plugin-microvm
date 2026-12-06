@@ -5,6 +5,7 @@ package agent
 import (
 	"archive/tar"
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,12 +31,64 @@ const copyChunk = 256 << 10
 // CopyIn extracts a tar at the destination, creating it and its missing
 // parents, also for an empty archive, and keeping each entry's mode, owner,
 // times and extended attributes (GST-10). No entry or link lands outside
-// the destination, and a directory is never replaced by a non-directory.
+// the destination, and a directory is never replaced by a non-directory. A
+// CopyIn that names a job sees the job's mounts, as its Execs do, and ends
+// when the job does.
 func (s *server) CopyIn(stream agentv1.AgentService_CopyInServer) error {
 	first, err := stream.Recv()
 	if err != nil {
 		return err
 	}
+	j, done, err := s.jobs.use(first.GetJobId())
+	if err != nil {
+		return err
+	}
+	defer done()
+	recv := stream.Recv
+	if j != nil {
+		recv = recvUntil(j.ctx, stream.Recv)
+	}
+	return copyStatus(s.inJob(j, func() error { return s.copyIn(first, recv, stream) }))
+}
+
+// copyStatus is a copy's error as a status: a job's mount namespace that
+// can't be made is FailedPrecondition.
+func copyStatus(err error) error {
+	if noMounts := (*jobMountsError)(nil); errors.As(err, &noMounts) {
+		return status.Error(codes.FailedPrecondition, noMounts.Error())
+	}
+	return err
+}
+
+// recvUntil returns recv ended early by ctx's end: each receive runs in a
+// goroutine of its own, so a copy waiting for its next chunk ends with its
+// job. A receive left behind ends with the call, which ends the stream.
+func recvUntil(ctx context.Context, recv func() (*agentv1.CopyInRequest, error)) func() (*agentv1.CopyInRequest, error) {
+	type received struct {
+		req *agentv1.CopyInRequest
+		err error
+	}
+	return func() (*agentv1.CopyInRequest, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, "the copy's job has ended")
+		}
+		got := make(chan received, 1)
+		go func() {
+			req, err := recv()
+			got <- received{req, err}
+		}()
+		select {
+		case r := <-got:
+			return r.req, r.err
+		case <-ctx.Done():
+			return nil, status.Error(codes.FailedPrecondition, "the copy's job has ended")
+		}
+	}
+}
+
+// copyIn is CopyIn once its first request, first, is read; recv reads the
+// next.
+func (s *server) copyIn(first *agentv1.CopyInRequest, recv func() (*agentv1.CopyInRequest, error), stream agentv1.AgentService_CopyInServer) error {
 	dest := first.GetDestination()
 	if !filepath.IsAbs(dest) {
 		return status.Errorf(codes.InvalidArgument, "destination %q is not absolute", dest)
@@ -44,12 +97,12 @@ func (s *server) CopyIn(stream agentv1.AgentService_CopyInServer) error {
 		return status.Errorf(codes.FailedPrecondition, "destination %s: %v", dest, err)
 	}
 	r := &chunkReader{next: first.GetChunk(), recv: func() ([]byte, error) {
-		req, err := stream.Recv()
+		req, err := recv()
 		if err != nil {
 			return nil, err
 		}
-		if req.GetDestination() != "" {
-			return nil, status.Error(codes.InvalidArgument, "destination set after the first request")
+		if req.GetDestination() != "" || req.GetJobId() != "" {
+			return nil, status.Error(codes.InvalidArgument, "destination or job set after the first request")
 		}
 		return req.GetChunk(), nil
 	}}
@@ -419,13 +472,57 @@ func ownedBy(fi fs.FileInfo, hdr *tar.Header) bool {
 
 // CopyOut returns the path as a tar, entries named relative to its parent,
 // with hard links and extended attributes kept. A missing path returns an
-// empty tar, two zero blocks (GST-11).
+// empty tar, two zero blocks (GST-11). A CopyOut that names a job sees the
+// job's mounts, as its Execs do, and ends when the job does.
 func (s *server) CopyOut(req *agentv1.CopyOutRequest, stream agentv1.AgentService_CopyOutServer) error {
-	src := req.GetPath()
+	j, done, err := s.jobs.use(req.GetJobId())
+	if err != nil {
+		return err
+	}
+	if j == nil {
+		defer done()
+		return s.copyOut(req.GetPath(), func() error { return nil }, stream)
+	}
+	ended := status.Error(codes.FailedPrecondition, "the copy's job has ended")
+	jobEnded := func() error {
+		if j.ctx.Err() != nil {
+			return ended
+		}
+		return nil
+	}
+	copied := make(chan error, 1)
+	go func() {
+		// The copy counts in flight until it has ended, which EndJob waits
+		// for.
+		defer done()
+		copied <- copyStatus(s.inJob(j, func() error { return s.copyOut(req.GetPath(), jobEnded, stream) }))
+	}()
+	select {
+	case err := <-copied:
+		return err
+	case <-j.ctx.Done():
+		select {
+		case err := <-copied:
+			return err
+		default:
+		}
+		// The copy may be blocked sending to a client that doesn't read:
+		// the call's end ends the stream, which ends that send, and the
+		// copy then ends at once, never sending again.
+		return ended
+	}
+}
+
+// copyOut is CopyOut of src; jobEnded says why it must stop, before each
+// chunk it sends.
+func (s *server) copyOut(src string, jobEnded func() error, stream agentv1.AgentService_CopyOutServer) error {
 	if !filepath.IsAbs(src) {
 		return status.Errorf(codes.InvalidArgument, "path %q is not absolute", src)
 	}
 	w := bufio.NewWriterSize(sendChunks(func(b []byte) error {
+		if err := jobEnded(); err != nil {
+			return err
+		}
 		return stream.Send(&agentv1.CopyOutResponse{Chunk: b})
 	}), copyChunk)
 	tw := tar.NewWriter(w)

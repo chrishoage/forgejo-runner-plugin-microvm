@@ -35,6 +35,8 @@ const (
 	AgentService_CopyOut_FullMethodName      = "/runnermicrovm.agent.v1.AgentService/CopyOut"
 	AgentService_Flush_FullMethodName        = "/runnermicrovm.agent.v1.AgentService/Flush"
 	AgentService_Health_FullMethodName       = "/runnermicrovm.agent.v1.AgentService/Health"
+	AgentService_BeginJob_FullMethodName     = "/runnermicrovm.agent.v1.AgentService/BeginJob"
+	AgentService_EndJob_FullMethodName       = "/runnermicrovm.agent.v1.AgentService/EndJob"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -44,6 +46,12 @@ const (
 // AgentService prepares a VM at boot, starts its service, runs commands
 // inside it and copies files in and out. The job's steps run through the job's
 // container's agent.
+//
+// A VM can hold several jobs at once: BeginJob and EndJob bound a job in
+// the VM, and an Exec, CopyIn or CopyOut that names the job runs in a mount
+// namespace of its own, with the job's private workspace and /tmp, and an
+// Exec's processes in the job's cgroup. A call that names no job runs as
+// in a VM of one job: in the VM's own namespace and cgroup.
 type AgentServiceClient interface {
 	// Ping answers once the agent has finished its boot work and can serve
 	// every other call: the agent is up. A service's VM answers it before its
@@ -80,6 +88,25 @@ type AgentServiceClient interface {
 	// until it is healthy or unhealthy. The plugin calls it at Start, after
 	// StartService, until the service is no longer starting.
 	Health(ctx context.Context, in *HealthRequest, opts ...grpc.CallOption) (*HealthResponse, error)
+	// BeginJob begins a job in the VM: it creates the job's act path, mode
+	// 0777, and temp directory, mode 1777, which must not exist, the
+	// workspace parent and /tmp when the image lacks them, the job's private
+	// workspace and /tmp, and the job's cgroup. A job id the agent already
+	// has fails with AlreadyExists; a malformed request with InvalidArgument.
+	BeginJob(ctx context.Context, in *BeginJobRequest, opts ...grpc.CallOption) (*BeginJobResponse, error)
+	// EndJob ends a job: it kills every process in the job's cgroup with
+	// SIGKILL at once, waits until the cgroup is empty and the job's calls in
+	// flight have ended, deletes the job's private workspace and /tmp, its
+	// act path and temp directory, and the parents BeginJob created for them
+	// while they are empty, then writes the VM's read-write mounts and disks
+	// through to the host with a sync, freezing nothing, since other jobs
+	// keep using them. From its start, every call naming the job fails with
+	// FailedPrecondition, as one naming a job the agent doesn't know does.
+	// One that fails, or whose call ends first, leaves the job ending, and
+	// an EndJob of it again tries again. One of a job BeginJob is still
+	// making waits, as long as its call allows, for the begin to finish, then
+	// ends the job, or fails as for an unknown job if the begin failed.
+	EndJob(ctx context.Context, in *EndJobRequest, opts ...grpc.CallOption) (*EndJobResponse, error)
 }
 
 type agentServiceClient struct {
@@ -181,6 +208,26 @@ func (c *agentServiceClient) Health(ctx context.Context, in *HealthRequest, opts
 	return out, nil
 }
 
+func (c *agentServiceClient) BeginJob(ctx context.Context, in *BeginJobRequest, opts ...grpc.CallOption) (*BeginJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginJobResponse)
+	err := c.cc.Invoke(ctx, AgentService_BeginJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentServiceClient) EndJob(ctx context.Context, in *EndJobRequest, opts ...grpc.CallOption) (*EndJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndJobResponse)
+	err := c.cc.Invoke(ctx, AgentService_EndJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -188,6 +235,12 @@ func (c *agentServiceClient) Health(ctx context.Context, in *HealthRequest, opts
 // AgentService prepares a VM at boot, starts its service, runs commands
 // inside it and copies files in and out. The job's steps run through the job's
 // container's agent.
+//
+// A VM can hold several jobs at once: BeginJob and EndJob bound a job in
+// the VM, and an Exec, CopyIn or CopyOut that names the job runs in a mount
+// namespace of its own, with the job's private workspace and /tmp, and an
+// Exec's processes in the job's cgroup. A call that names no job runs as
+// in a VM of one job: in the VM's own namespace and cgroup.
 type AgentServiceServer interface {
 	// Ping answers once the agent has finished its boot work and can serve
 	// every other call: the agent is up. A service's VM answers it before its
@@ -224,6 +277,25 @@ type AgentServiceServer interface {
 	// until it is healthy or unhealthy. The plugin calls it at Start, after
 	// StartService, until the service is no longer starting.
 	Health(context.Context, *HealthRequest) (*HealthResponse, error)
+	// BeginJob begins a job in the VM: it creates the job's act path, mode
+	// 0777, and temp directory, mode 1777, which must not exist, the
+	// workspace parent and /tmp when the image lacks them, the job's private
+	// workspace and /tmp, and the job's cgroup. A job id the agent already
+	// has fails with AlreadyExists; a malformed request with InvalidArgument.
+	BeginJob(context.Context, *BeginJobRequest) (*BeginJobResponse, error)
+	// EndJob ends a job: it kills every process in the job's cgroup with
+	// SIGKILL at once, waits until the cgroup is empty and the job's calls in
+	// flight have ended, deletes the job's private workspace and /tmp, its
+	// act path and temp directory, and the parents BeginJob created for them
+	// while they are empty, then writes the VM's read-write mounts and disks
+	// through to the host with a sync, freezing nothing, since other jobs
+	// keep using them. From its start, every call naming the job fails with
+	// FailedPrecondition, as one naming a job the agent doesn't know does.
+	// One that fails, or whose call ends first, leaves the job ending, and
+	// an EndJob of it again tries again. One of a job BeginJob is still
+	// making waits, as long as its call allows, for the begin to finish, then
+	// ends the job, or fails as for an unknown job if the begin failed.
+	EndJob(context.Context, *EndJobRequest) (*EndJobResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -254,6 +326,12 @@ func (UnimplementedAgentServiceServer) Flush(context.Context, *FlushRequest) (*F
 }
 func (UnimplementedAgentServiceServer) Health(context.Context, *HealthRequest) (*HealthResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Health not implemented")
+}
+func (UnimplementedAgentServiceServer) BeginJob(context.Context, *BeginJobRequest) (*BeginJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BeginJob not implemented")
+}
+func (UnimplementedAgentServiceServer) EndJob(context.Context, *EndJobRequest) (*EndJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndJob not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -377,6 +455,42 @@ func _AgentService_Health_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_BeginJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).BeginJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_BeginJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).BeginJob(ctx, req.(*BeginJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AgentService_EndJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).EndJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_EndJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).EndJob(ctx, req.(*EndJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -399,6 +513,14 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Health",
 			Handler:    _AgentService_Health_Handler,
+		},
+		{
+			MethodName: "BeginJob",
+			Handler:    _AgentService_BeginJob_Handler,
+		},
+		{
+			MethodName: "EndJob",
+			Handler:    _AgentService_EndJob_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

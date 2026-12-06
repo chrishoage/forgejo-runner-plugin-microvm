@@ -15,6 +15,12 @@ import "google/protobuf/duration.proto";
 // AgentService prepares a VM at boot, starts its service, runs commands
 // inside it and copies files in and out. The job's steps run through the job's
 // container's agent.
+//
+// A VM can hold several jobs at once: BeginJob and EndJob bound a job in
+// the VM, and an Exec, CopyIn or CopyOut that names the job runs in a mount
+// namespace of its own, with the job's private workspace and /tmp, and an
+// Exec's processes in the job's cgroup. A call that names no job runs as
+// in a VM of one job: in the VM's own namespace and cgroup.
 service AgentService {
   // Ping answers once the agent has finished its boot work and can serve
   // every other call: the agent is up. A service's VM answers it before its
@@ -57,6 +63,27 @@ service AgentService {
   // until it is healthy or unhealthy. The plugin calls it at Start, after
   // StartService, until the service is no longer starting.
   rpc Health(HealthRequest) returns (HealthResponse);
+
+  // BeginJob begins a job in the VM: it creates the job's act path, mode
+  // 0777, and temp directory, mode 1777, which must not exist, the
+  // workspace parent and /tmp when the image lacks them, the job's private
+  // workspace and /tmp, and the job's cgroup. A job id the agent already
+  // has fails with AlreadyExists; a malformed request with InvalidArgument.
+  rpc BeginJob(BeginJobRequest) returns (BeginJobResponse);
+
+  // EndJob ends a job: it kills every process in the job's cgroup with
+  // SIGKILL at once, waits until the cgroup is empty and the job's calls in
+  // flight have ended, deletes the job's private workspace and /tmp, its
+  // act path and temp directory, and the parents BeginJob created for them
+  // while they are empty, then writes the VM's read-write mounts and disks
+  // through to the host with a sync, freezing nothing, since other jobs
+  // keep using them. From its start, every call naming the job fails with
+  // FailedPrecondition, as one naming a job the agent doesn't know does.
+  // One that fails, or whose call ends first, leaves the job ending, and
+  // an EndJob of it again tries again. One of a job BeginJob is still
+  // making waits, as long as its call allows, for the begin to finish, then
+  // ends the job, or fails as for an unknown job if the begin failed.
+  rpc EndJob(EndJobRequest) returns (EndJobResponse);
 }
 
 message PingRequest {}
@@ -87,6 +114,12 @@ message ExecRequest {
   // Empty: the image's working directory, else `/`. A missing one is created,
   // owned by the exec user (GST-6).
   string working_dir = 4;
+  // The job the Exec belongs to, which BeginJob began; empty: none. The
+  // command then runs in a fresh mount namespace with the job's private
+  // workspace over its workspace parent and its private /tmp over /tmp,
+  // and is born in the job's cgroup. An env whose GITHUB_WORKSPACE is not
+  // under the job's workspace parent is a start error, naming both.
+  string job_id = 5;
 }
 
 message ExecResponse {
@@ -111,6 +144,9 @@ message CopyInRequest {
   string destination = 1;
   // The next chunk of the tar archive. An empty archive sends no chunk.
   bytes chunk = 2;
+  // The job the copy belongs to, set in the first request only; empty:
+  // none. The copy then sees the job's mounts, as the job's Execs do.
+  string job_id = 3;
 }
 
 message CopyInResponse {}
@@ -119,6 +155,9 @@ message CopyOutRequest {
   // The absolute guest path to archive. A missing path returns an empty tar
   // (GST-11).
   string path = 1;
+  // The job the copy belongs to; empty: none. The copy then sees the job's
+  // mounts, as the job's Execs do.
+  string job_id = 2;
 }
 
 message CopyOutResponse {
@@ -130,6 +169,32 @@ message CopyOutResponse {
 message FlushRequest {}
 
 message FlushResponse {}
+
+message BeginJobRequest {
+  // The job's id: 1 to 64 of A-Z, a-z, 0-9, - and _. It names the job's
+  // cgroup and private directories in the guest.
+  string job_id = 1;
+  // The job's act path and temp directory, which Create returned to the
+  // runner. Neither may exist yet.
+  string act_path = 2;
+  string temp_dir = 3;
+  // The workspace parent: the runner's container.workdir_parent, under
+  // which the runner puts every job's GITHUB_WORKSPACE.
+  //
+  // The three are absolute, clean guest paths other than /, and no two of
+  // them, /tmp and the agent's own /.runner-microvm may be one at or under
+  // another: the job's calls see the workspace parent and /tmp private, and
+  // EndJob deletes the act path and temp directory.
+  string workdir_parent = 4;
+}
+
+message BeginJobResponse {}
+
+message EndJobRequest {
+  string job_id = 1;
+}
+
+message EndJobResponse {}
 
 message HealthRequest {}
 

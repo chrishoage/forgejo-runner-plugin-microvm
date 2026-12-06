@@ -3,8 +3,11 @@
 // Package agent is the agent that runs inside every VM: it makes the guest's
 // boot mounts, configures its network, hostname and name resolution from its
 // boot config, then serves the agent protocol's Ping, StartService, Exec,
-// CopyIn, CopyOut, Flush and Health; once StartService has started the boot
-// config's service, and its image's health check, until the service exits.
+// CopyIn, CopyOut, Flush, Health, BeginJob and EndJob; once StartService
+// has started the boot config's service, and its image's health check,
+// until the service exits. A VM can hold several jobs, which BeginJob and
+// EndJob bound: each job's Execs and copies get the job's own workspace
+// and /tmp, and its processes a cgroup of the job's own.
 //
 // The agent binary may depend only on the standard library, grpc, protobuf,
 // vishvananda/netlink, moby/sys/user, this package, internal/logging,
@@ -282,6 +285,10 @@ type server struct {
 	// flushes are the Flush calls in flight, which the agent lets finish
 	// as it stops once its command has exited.
 	flushes flushCalls
+	// jobs are the jobs BeginJob began, which EndJob ends.
+	jobs jobTable
+	// iso keeps the jobs apart; nil is the real kernel.
+	iso isolation
 	// execExited, when set, is called once Exec has told its output that
 	// the command exited: a test's view of it. Nil outside tests.
 	execExited func()
