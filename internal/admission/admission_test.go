@@ -25,12 +25,13 @@ type queue struct {
 	waits    map[string][]Wait
 	ended    map[string][]error
 	errs     map[string]error
+	inTurn   map[string]bool
 	cancels  map[string]context.CancelFunc
 	wg       sync.WaitGroup
 }
 
 func newQueue(t *testing.T, capMiB uint64) *queue {
-	return &queue{t: t, b: New(capMiB), waits: map[string][]Wait{}, ended: map[string][]error{}, errs: map[string]error{}, cancels: map[string]context.CancelFunc{}}
+	return &queue{t: t, b: New(capMiB), waits: map[string][]Wait{}, ended: map[string][]error{}, errs: map[string]error{}, inTurn: map[string]bool{}, cancels: map[string]context.CancelFunc{}}
 }
 
 // admit starts admitting job, needing need MiB, and returns once it is
@@ -40,12 +41,18 @@ func (q *queue) admit(job string, need uint64) { q.admitDisks(job, need) }
 // admitDisks starts admitting job, needing disks and need MiB, as admit
 // does.
 func (q *queue) admitDisks(job string, need uint64, disks ...Disk) {
+	q.admitTurn(job, "", need, disks...)
+}
+
+// admitTurn starts admitting job, needing disks, turn and need MiB, as admit
+// does.
+func (q *queue) admitTurn(job, turn string, need uint64, disks ...Disk) {
 	ctx, cancel := context.WithCancel(q.t.Context())
 	q.mu.Lock()
 	q.cancels[job] = cancel
 	q.mu.Unlock()
 	q.wg.Go(func() {
-		err := q.b.Admit(ctx, job, disks, need, Observer{
+		err := q.b.AdmitInTurn(ctx, job, turn, disks, need, Observer{
 			Waiting: func(w Wait) {
 				q.mu.Lock()
 				q.waits[job] = append(q.waits[job], w)
@@ -54,6 +61,11 @@ func (q *queue) admitDisks(job string, need uint64, disks ...Disk) {
 			Waited: func(_ Wait, _ time.Duration, err error) {
 				q.mu.Lock()
 				q.ended[job] = append(q.ended[job], err)
+				q.mu.Unlock()
+			},
+			InTurn: func() {
+				q.mu.Lock()
+				q.inTurn[job] = true
 				q.mu.Unlock()
 			},
 		})
@@ -632,5 +644,202 @@ func TestADiskListedTwiceIsOneEntry(t *testing.T) {
 		q.release("a")
 		q.want("a", "b")
 		q.release("b")
+	})
+}
+
+// A turn is held by one job at a time, in arrival order; each wait for it
+// names the turn, its holder and how many are ahead. Turns of other names
+// don't wait for each other, and a turn nobody holds or waits for is
+// dropped.
+func TestATurnIsHeldByOneJobAtATime(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 0)
+		defer q.end()
+		for _, job := range []string{"a", "b", "c"} {
+			q.admitTurn(job, "p", 0)
+		}
+		q.admitTurn("other", "q", 0)
+		q.want("a", "other")
+		for job, ahead := range map[string]int{"b": 0, "c": 1} {
+			want := []Wait{{Turn: "p", Holders: []string{"a"}, Ahead: ahead}}
+			if got := q.waitsOf(job); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s's waits = %+v, want %+v", job, got, want)
+			}
+		}
+		q.release("a")
+		q.want("a", "other", "b")
+		q.release("b")
+		q.want("a", "other", "b", "c")
+		q.release("c")
+		q.release("other")
+		if len(q.b.turns) != 0 || len(q.b.jobs) != 0 {
+			t.Errorf("%d turns and %d jobs left", len(q.b.turns), len(q.b.jobs))
+		}
+	})
+}
+
+// A job takes its turn after its disks: one that waits for a disk keeps
+// its place in the disk's queue, ahead of the jobs arriving after it,
+// whatever holds its turn, and takes the turn once it has the disk.
+func TestATurnIsTakenAfterTheDisks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 0)
+		defer q.end()
+		q.admitTurn("vm1", "p", 0, rw(1))
+		q.admitDisks("job", 0, rw(1))
+		q.admitTurn("vm2", "p", 0, rw(1))
+		q.admitDisks("later", 0, rw(1))
+		q.want("vm1")
+		d := rw(1)
+		if got, want := q.waitsOf("vm2"), []Wait{{Disk: &d, Holders: []string{"vm1"}, Ahead: 1}}; !reflect.DeepEqual(got, want) {
+			t.Errorf("vm2's waits = %+v, want %+v", got, want)
+		}
+		q.release("vm1")
+		q.want("vm1", "job")
+		q.release("job")
+		q.want("vm1", "job", "vm2")
+		q.release("vm2")
+		q.want("vm1", "job", "vm2", "later")
+		q.release("later")
+	})
+}
+
+// Behind reports a job waiting behind another in a disk queue or a turn
+// the other holds or waits in, naming the disk, or no disk for a turn, and
+// one waiting for memory while the other holds its own, naming memory; a
+// wait for memory while the other waits for its own doesn't count, and nor
+// does a job ahead.
+func TestBehind(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 1024)
+		defer q.end()
+		wantBehind := func(job, disk string, ok bool) {
+			t.Helper()
+			if l, b := q.b.Behind(job); l != (Line{Disk: disk}) || b != ok {
+				t.Errorf("Behind(%s) = %+v, %v; want disk %q, %v", job, l, b, disk, ok)
+			}
+		}
+		wantBehind("unknown", "", false)
+		q.admitDisks("first", 512)
+		q.admitTurn("vm", "p", 1024, ro(1), rw(2))
+		q.admitDisks("mem", 512)
+		// vm waits for its memory, and mem behind it.
+		wantBehind("vm", "", false)
+		q.release("first")
+		q.want("first", "vm")
+		// vm holds its memory, and mem waits for it.
+		if l, b := q.b.Behind("vm"); l != (Line{Memory: true}) || !b {
+			t.Errorf("Behind(vm), holding the memory mem waits for, = %+v, %v; want memory, true", l, b)
+		}
+		q.cancel("mem")
+		wantBehind("vm", "", false)
+		q.admitDisks("writer", 0, rw(2))
+		wantBehind("vm", "/disk2", true)
+		q.admitDisks("after", 0, rw(2))
+		wantBehind("writer", "/disk2", true)
+		wantBehind("after", "", false)
+		q.cancel("writer")
+		q.cancel("after")
+		wantBehind("vm", "", false)
+		q.admitTurn("next", "p", 0)
+		wantBehind("vm", "", true)
+		wantBehind("next", "", false)
+		q.release("vm")
+		q.want("first", "vm", "next")
+		q.release("next")
+	})
+}
+
+// BehindUntil counts only the jobs ahead of until in a line until waits in,
+// every waiter in a line it doesn't, and none skip reports.
+func TestBehindUntil(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 0)
+		defer q.end()
+		q.admitTurn("vm", "p", 0, rw(1))
+		q.admitDisks("a", 0, rw(1))
+		q.admitDisks("b", 0, rw(1))
+		for _, tc := range []struct {
+			until string
+			skip  func(string) bool
+			want  bool
+		}{
+			{until: "a", want: false},
+			{until: "b", want: true},
+			{until: "b", skip: func(job string) bool { return job == "a" }, want: false},
+			{until: "elsewhere", skip: func(job string) bool { return job == "a" }, want: true},
+			{until: "elsewhere", skip: func(string) bool { return true }, want: false},
+		} {
+			if _, got := q.b.BehindUntil("vm", tc.until, tc.skip); got != tc.want {
+				t.Errorf("BehindUntil(vm, %s) = %v, want %v", tc.until, got, tc.want)
+			}
+		}
+		q.release("vm")
+		q.release("a")
+		q.release("b")
+	})
+}
+
+// A job admitted from a line holds it from that moment: Behind sees a job
+// waiting behind it there before its Admit has returned, while its Waiting
+// still runs.
+func TestBehindSeesAJobAsItIsAdmitted(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 0)
+		defer q.end()
+		q.admitDisks("holder", 0, rw(1))
+		told := make(chan struct{})
+		done := make(chan error)
+		go func() {
+			done <- q.b.Admit(t.Context(), "vm", []Disk{rw(1)}, 0, Observer{Waiting: func(Wait) { <-told }})
+		}()
+		synctest.Wait()
+		q.admitDisks("after", 0, rw(1))
+		q.release("holder")
+		if l, ok := q.b.Behind("vm"); !ok || l.Disk != "/disk1" {
+			t.Errorf("Behind(vm), admitted while its Waiting runs, = %+v, %v; want /disk1, true", l, ok)
+		}
+		close(told)
+		if err := <-done; err != nil {
+			t.Fatalf("vm's Admit = %v", err)
+		}
+		q.release("vm")
+		q.want("holder", "after")
+		q.release("after")
+	})
+}
+
+// InTurn runs once a job holds its turn or waits in its line: not for a
+// job with no turn, nor for one still waiting for a disk before it.
+func TestInTurn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := newQueue(t, 0)
+		defer q.end()
+		q.admitDisks("holder", 0, rw(1))
+		q.admitTurn("a", "p", 0)
+		q.admitTurn("b", "p", 0)
+		q.admitDisks("none", 0)
+		q.admitTurn("disk", "p", 0, rw(1))
+		wantIn := func(want map[string]bool) {
+			t.Helper()
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if !reflect.DeepEqual(q.inTurn, want) {
+				t.Errorf("in their turn's line: %v, want %v", q.inTurn, want)
+			}
+		}
+		wantIn(map[string]bool{"a": true, "b": true})
+		q.release("holder")
+		wantIn(map[string]bool{"a": true, "b": true, "disk": true})
+		q.release("a")
+		q.release("b")
+		q.release("disk")
+		q.release("none")
 	})
 }
