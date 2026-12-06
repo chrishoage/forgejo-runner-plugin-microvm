@@ -79,8 +79,16 @@ The host process that owns everything belonging to one job: its job network, its
 _Avoid_: job runner, worker, shim
 
 **Job logs**:
-A job's process log, and each of its VMs' log and console, on the host. Deleted at Remove unless the operator keeps them; then they are kept logs.
+A job's process log, and each of its VMs' VM log and console, on the host. Deleted at Remove unless the operator keeps them; then they are kept logs.
 _Avoid_: job output (what steps print, which goes to the runner)
+
+**Console**:
+What a VM's guest writes to its console, kept on the host as one of the job logs: the kernel's and agent's output, a service's stdout and stderr, and each health check's output.
+_Avoid_: service log, container log
+
+**VM log**:
+What a VM child and libkrun write about running the VM, on the host.
+_Avoid_: console
 
 **Job binary**:
 The program the job process runs, embedded in `runner-microvm` and written out by the plugin.

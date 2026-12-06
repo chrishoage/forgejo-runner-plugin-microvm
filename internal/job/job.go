@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -86,7 +87,8 @@ func Main(args []string) int {
 
 // The most of a console or VM log file a VMExited carries: what the
 // plugin's error for the VM's exit keeps, its last 20 lines, is at most
-// this much too (PROTO-10, VM-8).
+// this much too (PROTO-10, VM-8). It is far below half of logBound, so a
+// tail never reaches back to a rewritten file's marker line.
 const tailBytes = 4 << 10
 
 // maxVMs is the most VMs a job has: the job network's /24 gives the gateway
@@ -188,7 +190,7 @@ func run(ctx context.Context, in io.Reader, out io.Writer, live *os.File, th *th
 	if err := send(out, &jobv1.Event{Event: &jobv1.Event_NetworkUp{NetworkUp: &jobv1.NetworkUp{}}}); err != nil {
 		return err
 	}
-	return runVMs(ctx, spec, links, live, th, out, log)
+	return runVMs(ctx, spec, links, live, th, out, log, openVMOutput)
 }
 
 // startNetwork starts the spec's job network and attaches each of its VMs,
@@ -269,7 +271,10 @@ type vmExit struct {
 // it prepares each VM in the spec's order, then starts every VM child, each
 // on th with the liveness pipe live as its fd 3 and its link as its fd 4,
 // reporting each one's VMStarted, and reports each one's VMExited as it
-// exits, until every VM child has exited and been waited for.
+// exits, until every VM child has exited and been waited for. It copies each
+// VM's console and VM log into their files (vmOutput, which open opens:
+// openVMOutput, but for a test's), and a VM's exit arrives only once its
+// copies have ended, so its VMExited's tails hold its last output.
 //
 // A VM other than the job's container exiting doesn't end the job. The
 // job's container exiting does: runVMs kills the other VM children, reports
@@ -282,7 +287,7 @@ type vmExit struct {
 // Failed's reason names the cause first, as Start's error shows it
 // (PROTO-10): a mount or a disk, by its source, the scratch disk, whose path
 // names its VM's directory, or the VM.
-func runVMs(ctx context.Context, spec *jobv1.Spec, links []*os.File, live *os.File, th *thread, out io.Writer, log *slog.Logger) error {
+func runVMs(ctx context.Context, spec *jobv1.Spec, links []*os.File, live *os.File, th *thread, out io.Writer, log *slog.Logger, open outputOpener) error {
 	vms, err := prepareVMs(ctx, spec, links, th)
 	if err != nil {
 		return fail(out, err)
@@ -299,14 +304,14 @@ func runVMs(ctx context.Context, spec *jobv1.Spec, links []*os.File, live *os.Fi
 	running := 0
 	var startErr, sendErr error
 	for i, v := range vms {
-		cmd, err := startVM(ctx, spec, v, live, th, log)
+		cmd, output, err := startVM(ctx, spec, v, open, logBound, live, th, log)
 		if err != nil {
 			startErr = fmt.Errorf("VM %s: %w", v.vm.GetName(), err)
 			break
 		}
 		cmds[i] = cmd
 		running++
-		go func() { exits <- waitVM(i, cmd) }()
+		go func() { exits <- waitVM(i, cmd, output) }()
 		err = send(out, &jobv1.Event{Event: &jobv1.Event_VmStarted{VmStarted: &jobv1.VMStarted{
 			Vm: uint32(i), Pid: int32(cmd.Process.Pid), //nolint:gosec // G115: an index is below maxVMs, and a pid fits in an int32
 		}}})
@@ -402,9 +407,11 @@ func killAll(cmds []*exec.Cmd) {
 	}
 }
 
-// waitVM waits for VM index's VM child, cmd, to exit.
-func waitVM(index int, cmd *exec.Cmd) vmExit {
+// waitVM waits for VM index's VM child, cmd, to exit, and then for the
+// copies of its output to end.
+func waitVM(index int, cmd *exec.Cmd, output *vmOutput) vmExit {
 	err := cmd.Wait()
+	output.finish()
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
 		return vmExit{index: index, err: err}
@@ -417,10 +424,29 @@ func waitVM(index int, cmd *exec.Cmd) vmExit {
 }
 
 // startVM starts v's VM child on th, with the liveness pipe live as its
-// fd 3, its link as its fd 4 and its disks as fd 5 and up, and returns it
-// running. Once it has started, only the VM child holds v's link.
-func startVM(ctx context.Context, spec *jobv1.Spec, v *preparedVM, live *os.File, th *thread, log *slog.Logger) (*exec.Cmd, error) {
+// fd 3, its link as its fd 4, its disks as fd 5 and up and its console
+// pipe's write end as the fd after them, and returns it running, with its
+// output, which open opened and is being copied into the VM's files: the
+// caller calls its finish once the VM child has exited. Each file is held
+// to bound bytes.
+// Once the VM child has started, only it holds v's link and the write ends
+// of its output's pipes.
+func startVM(ctx context.Context, spec *jobv1.Spec, v *preparedVM, open outputOpener, bound int64, live *os.File, th *thread, log *slog.Logger) (_ *exec.Cmd, _ *vmOutput, err error) {
 	vm := v.vm
+	output, err := open(vm, bound, log.With("vm", vm.GetName()))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			output.abandon()
+		}
+	}()
+	// fd 3 is the liveness pipe, fd 4 its VM's end of the frame socket,
+	// fd 5 and up its disks, in order, and the next one its console.
+	files := append([]*os.File{live, v.link}, v.disks...)
+	consoleFD := livenessFD + len(files)
+	files = append(files, output.console.w)
 	childSpec, err := specFile(&vmv1.Spec{
 		LibDir:          spec.GetLibDir(),
 		LibkrunLogLevel: spec.GetLibkrunLogLevel(),
@@ -433,42 +459,40 @@ func startVM(ctx context.Context, spec *jobv1.Spec, v *preparedVM, live *os.File
 		LayerTag:        vm.GetLayerTag(),
 		Mounts:          childMounts(vm.GetMounts()),
 		Disks:           childDisks(vm.GetDisks()),
-		Console:         vm.GetConsole(),
-		AgentSocket:     vm.GetAgentSocket(),
-		AgentPort:       vm.GetAgentPort(),
-		GuestMac:        vm.GetGuestMac(),
-		Boot:            vm.GetBoot(),
+		// libkrun opens the console's path itself, so it is given its
+		// descriptor's, as a disk's is: the pipe the job process copies
+		// into the console file, which libkrun never writes.
+		Console:     "/proc/self/fd/" + strconv.Itoa(consoleFD),
+		AgentSocket: vm.GetAgentSocket(),
+		AgentPort:   vm.GetAgentPort(),
+		GuestMac:    vm.GetGuestMac(),
+		Boot:        vm.GetBoot(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("VM child spec: %w", err)
+		return nil, nil, fmt.Errorf("VM child spec: %w", err)
 	}
 	// The VM child has its own copies once it has started.
 	defer func() { _ = childSpec.Close() }()
-	vmLog, err := os.OpenFile(vm.GetVmLog(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("VM log: %w", err)
-	}
-	defer func() { _ = vmLog.Close() }()
 	// The VM child stays in the job process's group, so killing the group
 	// kills it too. Its spec goes in on stdin, never on its command line,
 	// from a file, so no goroutine copies it in: a VM child that never
 	// reads it, or a process it left holding stdin, can't keep Wait
-	// waiting.
+	// waiting. Its stdout and stderr are a pipe's write end, a file too,
+	// which the job process copies into the VM log itself.
 	cmd := exec.CommandContext(ctx, spec.GetJobBinary(), "vm") //nolint:gosec // G204: the plugin names its own job binary
 	cmd.Stdin = childSpec
-	cmd.Stdout, cmd.Stderr = vmLog, vmLog
-	// fd 3 is the liveness pipe, fd 4 its VM's end of the frame socket,
-	// and fd 5 and up its disks, in order.
-	cmd.ExtraFiles = append([]*os.File{live, v.link}, v.disks...)
+	cmd.Stdout, cmd.Stderr = output.vmLog.w, output.vmLog.w
+	cmd.ExtraFiles = files
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := th.do(ctx, cmd.Start); err != nil {
-		return nil, fmt.Errorf("start the VM child: %w", err)
+		return nil, nil, fmt.Errorf("start the VM child: %w", err)
 	}
 	// Only the VM child holds the VM's end now, so once it exits the
 	// switch's writes to it fail instead of filling its buffer.
 	_ = v.link.Close()
+	output.started()
 	log.Info("VM started", "vm", vm.GetName(), "index", v.index, "pid", cmd.Process.Pid)
-	return cmd, nil
+	return cmd, output, nil
 }
 
 // checkMounts checks each mount's source again, before the VM child starts:

@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+// logBound is the most a VM's console file or VM log file holds: a guest
+// can write either without end, and the state filesystem they are on also
+// holds the image cache and every other job's scratch disk (#159).
+const logBound = 16 << 20
+
 // logRetry is how long a boundedLog drops output after a failed write
 // before it tries the file again: a full filesystem fails every write, and
 // a failed rewrite has copied up to half the bound first.

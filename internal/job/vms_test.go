@@ -28,13 +28,13 @@ const vmsBound = 20 * time.Second
 
 // fakeVMs writes a shell script standing in for the job binary whose VM
 // child does scripts[i] for VM i: it reads its spec and tells its VM by the
-// console path testVMsSpec gives it. No test runs its own binary.
+// agent socket path testVMsSpec gives it. No test runs its own binary.
 func fakeVMs(t *testing.T, scripts ...string) string {
 	t.Helper()
 	var body strings.Builder
 	body.WriteString("#!/bin/sh\n[ \"$1\" = vm ] || exit 99\nspec=$(tr -d '\\000')\ncase \"$spec\" in\n")
 	for i, s := range scripts {
-		fmt.Fprintf(&body, "*/vm%d/console*)\n%s\n;;\n", i, s)
+		fmt.Fprintf(&body, "*/vm%d/agent.sock*)\n%s\n;;\n", i, s)
 	}
 	body.WriteString("esac\nexit 97\n")
 	path := filepath.Join(t.TempDir(), "runner-microvm-job")

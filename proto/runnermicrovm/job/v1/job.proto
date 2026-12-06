@@ -70,7 +70,9 @@ message VM {
   string scratch_disk = 4;
   uint64 scratch_size_bytes = 5;
   // The VM log file (the VM child's stdout and stderr) and the console file,
-  // both in <state>/jobs/<id>/<n>/.
+  // both in <state>/jobs/<id>/<n>/. The job process alone writes them, from
+  // a pipe each, and holds each to 16 MiB: a file at that bound is rewritten
+  // as a marker line and its newest half.
   string vm_log = 6;
   string console = 7;
   // The unix socket libkrun maps to the agent's vsock port, which the plugin
@@ -191,9 +193,10 @@ message VMExited {
   // The VM child's exit code.
   int32 exit_code = 2;
   // The end of the VM's console file, for the error that names why the VM
-  // stopped (VM-8, PROTO-10).
+  // stopped (VM-8, PROTO-10): the VM's last output, since the job process
+  // has copied all of it into the file before it sends the event.
   string console_tail = 3;
-  // The end of the VM's log file.
+  // The end of the VM's log file, its last output too.
   string log_tail = 4;
 }
 
