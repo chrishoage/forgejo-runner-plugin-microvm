@@ -7,6 +7,7 @@ Examples, each a complete file that the tests run through the same checks as `ru
 - [`examples/config-minimal.yaml`](examples/config-minimal.yaml): a `default` profile and nothing else.
 - [`examples/config-plugin-level.yaml`](examples/config-plugin-level.yaml): every plugin-level key.
 - [`examples/config-profiles.yaml`](examples/config-profiles.yaml): profiles with scratch paths, mounts and disks, sharing values through a YAML anchor.
+- [`examples/config-shared.yaml`](examples/config-shared.yaml): a shared profile, whose jobs run in one VM, with a read-write disk and `container_command: image`.
 
 ## The config file
 
@@ -104,6 +105,8 @@ Reloaded on `SIGHUP`. A key left out takes its built-in value. A job's services 
 | `disks` | `[]` | Host files attached to the job's container as block devices, each mounted at its target; each read-only one to each service too, never a read-write one | a list of entries (below); each source an existing regular file |
 | `force_pull` | `false` | `true` looks each image's tag up in the registry on every Start, a service's too, even when the image cache holds it; a registry error then fails the Start | a boolean (see [General rules](#general-rules)) |
 | `container_command` | `none` | What the job's container's VM runs beside the steps: `none`, nothing; `image`, its image's command, its `ENTRYPOINT` followed by its `CMD`, the way a service's VM runs its own (below). Services always run their image's command, whatever this says. **Experimental:** to be removed (below). | `none` or `image` |
+| `isolation` | `job` | What keeps the profile's jobs apart: `job`, a VM of its own for each job; `none`, every job on the profile in one shared VM, with no security boundary between them ([Shared profiles](#shared-profiles), below). Allowed on any profile, `default` included. **Unstable** (see [General rules](#general-rules)). | `job` or `none` |
+| `workdir_parent` | `/workspace` with `isolation: none`; none otherwise | The runner's `container.workdir_parent`, under which the runner puts each job's `GITHUB_WORKSPACE`: in a shared VM, each job sees a private directory there. Only on a profile with `isolation: none`. **Unstable**. | a guest path (below), not at, under or above `/tmp`, `/opt/hostedtoolcache`, `/run/runner-microvm/jobs` or `/.runner-microvm` |
 
 - **`0` is invalid for `cpus`, `memory_mib` and `scratch_gib`:** leave the key out to get the built-in value.
 - **The upper limits are only the ones past which the VM can't work:** 255 vCPUs and `memory_mib` within a 32-bit count, libkrun's own fields, and a scratch size whose byte count fits a signed 64-bit integer. There is no minimum memory: a VM too small to boot fails Start with its console.
@@ -114,6 +117,7 @@ Reloaded on `SIGHUP`. A key left out takes its built-in value. A job's services 
   - an image with neither an `ENTRYPOINT` nor a `CMD` fails Start, naming the image;
   - any exit of the command, 0 included, stops the VM and fails the job at its next step, so an image whose entrypoint starts a daemon in the background must keep a process in the foreground;
   - it applies to whatever image the job's container has, a workflow's own `container:` image included.
+- **`workdir_parent` must be the runner's `container.workdir_parent`.** A step whose `GITHUB_WORKSPACE` isn't under it fails before it starts, naming both, so a value that has drifted from the runner's config fails loudly instead of letting jobs share a workspace.
 - **At most 3 mounts plus disks in one profile,** on x86_64, the only supported architecture: libkrun gives a VM 11 device interrupt lines, and every VM already uses 8. More stops startup at the later of the `mounts` and `disks` keys.
 
 ### Guest paths
@@ -151,6 +155,20 @@ What the job sees:
 - **A read-write disk's data is flushed when its job ends normally.** A killed VM or plugin may lose its last writes.
 - **On a read-write mount, files a job creates as root are owned by the plugin's user when the plugin runs unprivileged;** a job user with another uid can't create files there, and `chown` fails. With the plugin running as root, files get the guest's uid and gid.
 
+## Shared profiles
+
+A profile with `isolation: none` is a shared profile: every job on a label that names it runs in the profile's one shared VM, as forgejo-runner's host mode runs jobs on one machine, instead of each job booting a VM of its own. Jobs keep what the VM's read-write disks, daemons and caches build up, and run at once in it. **It is not a security boundary:** every job runs as root in the one VM, and can read every other job's environment, `GITHUB_TOKEN` and secrets included, reach its files and signal its processes. Offer a shared label only to repositories that trust each other ([`operating.md`](operating.md), Shared profiles).
+
+- **The first job on the profile boots its shared VM, from its label's image; every job that arrives while it runs attaches to it.** The VM stops, flushed, when its last job is removed, and the next job boots a fresh one. A VM whose command, or the VM itself, exits fails every job in it at its next step.
+- **Each job has its own act path and temp directory, under `/run/runner-microvm/jobs/<environment id>/`, its own workspace over `workdir_parent`, and its own `/tmp`.** Everything else in the VM is shared, `HOME` and the tool cache included, as in host mode. **A daemon the VM runs, such as the image's command under `container_command: image`, sees the VM's own `workdir_parent` and `/tmp`, not a job's private ones:** a step that hands it `$GITHUB_WORKSPACE` or a path under `/tmp`, such as a bind mount for a container, hands it a shared, empty directory. Hand it a path under the job's act path or temp directory instead, which every process in the VM sees. A job's processes are killed at its Remove, also those it left in the background, and its writes to the VM's read-write storage are written through to the host.
+- **Every job in the VM has the VM's hostname, the profile's name made a DNS label,** one address and one port space: two jobs' services listening on one port collide, as in host mode.
+- **The profile's keys apply to the VM, once, at its boot:** `cpus`, `memory_mib`, `scratch_gib`, `scratch_paths`, `mounts` and `disks` are the VM's; `force_pull` looks the image up when the VM boots, never when a job attaches; `container_command: image` starts the image's command when the VM boots, and its `HEALTHCHECK` gates every job waiting on that boot, while a job attaching to a running VM starts nothing. The command's exit stops the VM.
+- **The VM takes `memory_mib` from `max_memory_mib` once, from its boot to its stop, and each of its disks one place in that disk's queue;** attached jobs take nothing more. So a job on another profile that wants a shared VM's read-write disk waits until the VM stops.
+- **The VM keeps the image it booted from and the profile as it was when it booted, until it stops.** Today a job whose label gives another image than the running VM's, or that was created after a reload changed the profile, fails Create naming both.
+- **Refused at Create:** a job with `services:`, and a job with its own `container:` image, each naming the label.
+- **Cap how many jobs run in the VM with the runner's `capacity`:** register a separate runner for the shared label, with its own `capacity`. The plugin has no key of its own for it.
+- **Paths a job sees private can't hold the profile's own:** a scratch path, a mount or a disk at or under `workdir_parent` or `/tmp` would be hidden from every job, and stops startup; so does a mount or a disk at or above `/run/runner-microvm/jobs`.
+
 ## General rules
 
 Each of these stops startup, fails a reload and fails `check`:
@@ -160,6 +178,8 @@ Each of these stops startup, fails a reload and fails `check`:
 - **a key with no value** (`state_dir:`, or `~` or `null` as the value), or **a value of the wrong type:** a quoted number is a string, and a boolean is one of `true`, `True`, `TRUE`, `false`, `False` and `FALSE`, unquoted or tagged `!!bool` (`"true"`, `tRUE`, `yes` and `on` are not);
 - **a relative path** in any path key;
 - **a YAML syntax error,** with the library's line, **a second YAML document,** or **a top level that isn't a mapping.**
+
+**Unstable** marks a key that is meant to stay, but whose values and behaviour may change between releases, each change in the changelog. **Experimental** marks a stopgap that will be removed once forgejo-runner's plugin protocol makes it unneeded, such as `container_command`.
 
 Two keys may have no value: `profiles:` defines no profiles, as leaving it out does, and a profile's name with no value (`name:`) is all built-in values.
 

@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A shared profile: every job on a label that names it runs in one VM, which
+# the first job boots and the last job's Remove stops, flushed. Jobs in it
+# keep what its disk, its daemons and its caches build up, and can read each
+# other's environment and secrets: offer its label only to repositories that
+# trust each other (docs/operating.md, Shared profiles).
+#
+# A runner label for it, with a runner of its own whose capacity caps how
+# many jobs run in the VM at once:
+#
+#   labels:
+#     - "shared:runner-microvm://registry.example/ci/build-daemon:1;profile=shared"
+max_memory_mib: 16384
+
+profiles:
+  shared:
+    isolation: none          # unstable: may change between releases
+    # The runner's container.workdir_parent: each job sees its own
+    # workspace under it. /workspace is the runner's default and this
+    # key's.
+    workdir_parent: /workspace
+    cpus: 8
+    memory_mib: 8192         # taken once, for the VM, however many jobs
+    scratch_gib: 40
+    # The VM's boot runs the image's command, once, before any job's first
+    # step, and its HEALTHCHECK says when the jobs may start. It is for a
+    # long-lived process the image brings, such as a daemon or a build
+    # cache server, which every job in the VM then uses; its exit stops the
+    # VM and fails the jobs in it. It doesn't see a job's private workspace
+    # or /tmp: hand it paths under the job's act path or temp directory
+    # instead, never $GITHUB_WORKSPACE or a /tmp path.
+    container_command: image
+    scratch_paths:
+      - /var/lib/cache       # empty at each VM boot, on the scratch disk
+    disks:
+      # Held by the VM from its boot to its stop. Each job's writes are on
+      # the host once its Remove returns.
+      - source: /srv/vols/shared.ext4
+        target: /var/lib/state
+        read_write: true

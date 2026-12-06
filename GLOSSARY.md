@@ -30,8 +30,16 @@ _Avoid_: reaper (reaping is of processes), expiry
 A runner label routed to the plugin, naming an image and optionally a profile. Today it is the only way a job chooses the shape of its VMs, because the plugin protocol passes no per-job or per-service VM options.
 
 **Profile**:
-A named VM shape (CPUs, memory, scratch size, scratch paths, mounts, disks) that an operator defines. Today a label selects it, and it is the only source of a VM's shape and storage, because the plugin protocol passes no per-job or per-service VM options. The job's container takes all of it; each service takes its shape (CPUs, memory, scratch size and scratch paths, and `force_pull`) and its read-only mounts and disks, never a read-write one, which only the job's container writes.
+A named VM shape (CPUs, memory, scratch size, scratch paths, mounts, disks) that an operator defines. Today a label selects it, and it is the only source of a VM's shape and storage, because the plugin protocol passes no per-job or per-service VM options. The job's container takes all of it; each service takes its shape (CPUs, memory, scratch size and scratch paths, and `force_pull`) and its read-only mounts and disks, never a read-write one, which only the job's container writes. A shared profile's is the shape and storage of its shared VM, which every job on it shares.
 _Avoid_: flavour, template, size
+
+**Shared profile**:
+A profile with `isolation: none`, an unstable key: every job on a label that names it runs in the profile's one shared VM, each with its own act path, temp directory, workspace and `/tmp`, and no security boundary between them.
+_Avoid_: multitenant profile, host mode (forgejo-runner's own mode, which a shared profile resembles)
+
+**Shared VM**:
+The one VM of a shared profile, owned by the plugin as an internal job of one VM outside the job table: booted by the first job that needs it, from that job's label's image, attached to by every job that arrives while it runs, and stopped, flushed, when its last job leaves.
+_Avoid_: host VM, pool
 
 **Memory budget**:
 The plugin's cap on the memory of every running VM, across all jobs (`max_memory_mib`). A job is admitted only when all its VMs fit, and holds its share until its VMs have ended.
@@ -67,7 +75,7 @@ _Avoid_: garbage collection, recovery
 ## Per-job processes
 
 **Job process**:
-The host process that owns everything belonging to one job: its job network, its VM children, its disk locks and its files. Ending it ends the job.
+The host process that owns everything belonging to one job: its job network, its VM children, its disk locks and its files. Ending it ends the job. A shared VM has one of its own, which the plugin owns; a job attached to it has none, and its job process log only names the shared VM and where its logs are.
 _Avoid_: job runner, worker, shim
 
 **Job logs**:
@@ -97,11 +105,11 @@ _Avoid_: router, host (the host is the machine the plugin runs on)
 ## Inside the VM
 
 **VM**:
-A microVM of a job, booted fresh from its image and discarded at Remove. A job has one or more: the job's container, and one for each service. A VM is identified by its index in the job spec, 0 being the job's container; its name is only its DNS name on the job network and its name in log lines, never a path or a cache key.
+A microVM of a job, booted fresh from its image and discarded at Remove. A job has one or more: the job's container, and one for each service. A job on a shared profile has none of its own: it runs in its profile's shared VM, which outlives it. A VM is identified by its index in the job spec, 0 being the job's container; its name is only its DNS name on the job network and its name in log lines, never a path or a cache key.
 _Avoid_: sandbox, container (except in "the job's container"), guest (except for what runs inside it)
 
 **Job's container**:
-The VM a job's steps run in, booted from the job's image; always the first VM in the job spec, index 0. When its profile's `container_command` is `image`, an experimental key, it also runs its image's command beside the steps, as a service's VM does, and its image's health check gates Start. Each service is another VM of the same job, on the same job network.
+The VM a job's steps run in, booted from the job's image; always the first VM in the job spec, index 0. On a shared profile it is the shared VM, which every job on the profile shares, and whose command, under `container_command: image`, starts once, at its boot. When its profile's `container_command` is `image`, an experimental key, it also runs its image's command beside the steps, as a service's VM does, and its image's health check gates Start. Each service is another VM of the same job, on the same job network.
 
 **Service**:
 One entry of a workflow's `services:`, run as a VM of its job, on the job network, with the shape of the job's profile.
@@ -123,7 +131,7 @@ What the plugin tells a VM's agent at boot: how to build the VM's root, its moun
 _Avoid_: agent config
 
 **Scratch disk**:
-A fresh disk for each VM that holds every change the job makes to that VM's root filesystem.
+A fresh disk for each VM that holds every change the job makes to that VM's root filesystem. A shared VM's is fresh at each of its boots, and holds the changes of every job that ran in it since.
 
 **Scratch path**:
 A guest directory that a profile puts straight on the scratch disk instead of the overlay. It starts empty at every boot and hides what the image has there.
@@ -172,7 +180,7 @@ The arrival-order line of jobs that want one disk, readers and writers alike. Re
 _Avoid_: lock (the disk lock is the job process's hold, which the queue precedes)
 
 **Flush**:
-Writing everything a VM holds for its read-write mounts and disks through to the host, and leaving each read-write disk clean, just before its job ends normally. A VM that is killed is never flushed, so its last writes may be lost.
+Writing everything a VM holds for its read-write mounts and disks through to the host, and leaving each read-write disk clean, just before its job ends normally. A VM that is killed is never flushed, so its last writes may be lost. A shared VM is flushed as it stops, after its last job; each job's end in it only syncs, freezing nothing, since the VM's other jobs keep writing.
 _Avoid_: sync (the system call it uses), shutdown
 
 ## Process

@@ -164,7 +164,9 @@ func (s *Server) exec(id string, call execRequest, stream pluginv1alpha.BackendP
 		s.logCall(ctx, "exec", j, begin, err, append([]any{"argv0", call.argv0()}, outcome...)...)
 	}()
 	defer func() { err = callError(ctx, j, err) }()
-	out, err := j.agent.Exec(ctx, call.agent())
+	areq := call.agent()
+	areq.JobId = j.agentJob()
+	out, err := j.agent.Exec(ctx, areq)
 	if err != nil {
 		return s.agentError(ctx, j, err)
 	}
@@ -240,7 +242,7 @@ func (s *Server) CopyIn(stream pluginv1alpha.BackendPlugin_CopyInServer) (err er
 		return s.agentError(ctx, j, err)
 	}
 	// Send's own errors surface in CloseAndRecv.
-	sendErr := sendChunks(in, first.GetDestPath(), first.GetData())
+	sendErr := sendChunks(in, first.GetDestPath(), j.agentJob(), first.GetData())
 	if sendErr == nil {
 		copied += len(first.GetData())
 	}
@@ -261,7 +263,7 @@ func (s *Server) CopyIn(stream pluginv1alpha.BackendPlugin_CopyInServer) (err er
 		if chunk.EnvironmentId != nil || chunk.DestPath != nil {
 			return status.Error(codes.InvalidArgument, "only the first chunk may set environment_id or dest_path")
 		}
-		if sendErr = sendChunks(in, "", chunk.GetData()); sendErr == nil {
+		if sendErr = sendChunks(in, "", "", chunk.GetData()); sendErr == nil {
 			copied += len(chunk.GetData())
 		}
 	}
@@ -277,14 +279,15 @@ func (s *Server) CopyIn(stream pluginv1alpha.BackendPlugin_CopyInServer) (err er
 const agentChunk = 256 << 10
 
 // sendChunks sends data to the agent's CopyIn in messages of at most
-// agentChunk, at least one, the first naming dest.
-func sendChunks(in agentv1.AgentService_CopyInClient, dest string, data []byte) error {
+// agentChunk, at least one, the first naming dest and job, the job the copy
+// belongs to in a shared VM.
+func sendChunks(in agentv1.AgentService_CopyInClient, dest, job string, data []byte) error {
 	for first := true; first || len(data) > 0; first = false {
 		n := min(len(data), agentChunk)
-		if err := in.Send(&agentv1.CopyInRequest{Destination: dest, Chunk: data[:n]}); err != nil {
+		if err := in.Send(&agentv1.CopyInRequest{Destination: dest, JobId: job, Chunk: data[:n]}); err != nil {
 			return err
 		}
-		dest, data = "", data[n:]
+		dest, job, data = "", "", data[n:]
 	}
 	return nil
 }
@@ -300,7 +303,7 @@ func (s *Server) CopyOut(req *pluginv1alpha.CopyOutRequest, stream pluginv1alpha
 	copied := 0
 	defer func() { s.logCall(ctx, "copy out", j, begin, err, "path", req.GetSrcPath(), "bytes", copied) }()
 	defer func() { err = callError(ctx, j, err) }()
-	out, err := j.agent.CopyOut(ctx, &agentv1.CopyOutRequest{Path: req.GetSrcPath()})
+	out, err := j.agent.CopyOut(ctx, &agentv1.CopyOutRequest{Path: req.GetSrcPath(), JobId: j.agentJob()})
 	if err != nil {
 		return s.agentError(ctx, j, err)
 	}
