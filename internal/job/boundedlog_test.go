@@ -430,3 +430,22 @@ func TestBoundedLogSurvivesAFailedRewrite(t *testing.T) {
 // boundedLog is what a copy writes to: a Write that reported an error or a
 // short count would end the copy and leave the pipe to fill.
 var _ io.Writer = (*boundedLog)(nil)
+
+// The test-only bound is the shipped one unless a build sets it, and then
+// a count of bytes no smaller than a rewritten file needs.
+func TestParseLogBound(t *testing.T) {
+	t.Parallel()
+	for s, want := range map[string]int64{"": logBound, "1024": 1024, "262144": 256 << 10} {
+		if got, err := parseLogBound(s); err != nil || got != want {
+			t.Errorf("parseLogBound(%q) = %d, %v; want %d", s, got, err, want)
+		}
+	}
+	for _, s := range []string{"16MiB", "1023", "0", "-1", " 4096"} {
+		if got, err := parseLogBound(s); err == nil || !strings.Contains(err.Error(), "test-only log bound") {
+			t.Errorf("parseLogBound(%q) = %d, %v; want an error naming the test-only log bound", s, got, err)
+		}
+	}
+	if testLogBound != "" {
+		t.Errorf("testLogBound is %q in a build that sets none", testLogBound)
+	}
+}
