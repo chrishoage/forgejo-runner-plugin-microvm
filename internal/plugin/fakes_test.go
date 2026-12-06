@@ -570,3 +570,13 @@ func (*fakeAgent) CopyOut(req *agentv1.CopyOutRequest, stream agentv1.AgentServi
 	}
 	return nil
 }
+
+// BeginJob begins the job, as an agent of a VM that holds several does.
+func (*fakeAgent) BeginJob(context.Context, *agentv1.BeginJobRequest) (*agentv1.BeginJobResponse, error) {
+	return &agentv1.BeginJobResponse{}, nil
+}
+
+// EndJob ends the job.
+func (*fakeAgent) EndJob(context.Context, *agentv1.EndJobRequest) (*agentv1.EndJobResponse, error) {
+	return &agentv1.EndJobResponse{}, nil
+}

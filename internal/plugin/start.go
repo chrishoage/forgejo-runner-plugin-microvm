@@ -156,6 +156,9 @@ func (s *Server) Start(req *pluginv1alpha.StartRequest, stream pluginv1alpha.Bac
 	ctx, cancel := callContext(stream.Context(), j)
 	defer cancel()
 	p := &progress{ctx: ctx, stream: stream, begin: time.Now(), log: s.log.With("env", j.id)}
+	if j.profile.Shared() {
+		return s.startAttached(ctx, stream, j, p)
+	}
 	img, err := s.boot(ctx, j, p)
 	if err == nil {
 		err = s.complete(ctx, j, p, envMap(img.Env))
@@ -177,6 +180,32 @@ func (s *Server) Start(req *pluginv1alpha.StartRequest, stream pluginv1alpha.Bac
 	j.ready.Store(true)
 	s.log.Info("started", "env", j.id, "took", time.Since(p.begin).Round(time.Millisecond), "image", j.image, "digest", img.Digest,
 		"layers", len(img.Layers), "layers_pulled", img.Pulled, "profile", j.profileName)
+	return nil
+}
+
+// startAttached is Start for j, a job on a shared profile, which is
+// locked: it attaches j to its profile's shared VM, booting one when none
+// runs (startShared), and ends with StartComplete carrying the VM's image's
+// environment. A failed one ends j in the VM, if it began there, and
+// detaches it; j takes nothing of admission itself.
+func (s *Server) startAttached(ctx context.Context, stream pluginv1alpha.BackendPlugin_StartServer, j *job, p *progress) error {
+	img, err := s.startShared(ctx, j, p)
+	if err == nil {
+		err = completeShared(ctx, p, envMap(img.Env))
+	}
+	if err != nil {
+		vm := ""
+		if j.vm != nil {
+			vm = j.vm.job.id
+		}
+		s.leaveShared(context.WithoutCancel(ctx), j)
+		j.startErr = err
+		s.log.Error("start failed", "env", j.id, "shared_vm", vm, "err", withoutOutput(err))
+		return startError(ctx, stream.Context(), err)
+	}
+	j.ready.Store(true)
+	s.log.Info("started", "env", j.id, "took", time.Since(p.begin).Round(time.Millisecond), "image", j.image, "digest", img.Digest,
+		"layers", len(img.Layers), "layers_pulled", 0, "profile", j.profileName, "shared_vm", j.vm.job.id)
 	return nil
 }
 
@@ -279,6 +308,10 @@ type progress struct {
 	// stalled is set once a line's Send outlived ctx: it may still run,
 	// so nothing more is sent on the stream.
 	stalled bool
+	// sink, when set, takes each line's text in place of the stream: a
+	// shared VM's boot hands its lines to every job waiting on it, each
+	// of which sends them at its own Start's time.
+	sink func(text string)
 }
 
 // line sends one progress line of format and args.
@@ -287,6 +320,10 @@ func (p *progress) line(format string, args ...any) { p.lineUntil(p.ctx, format,
 // lineUntil sends a line as line does, but gives up on it as soon as ctx,
 // derived from p.ctx, ends.
 func (p *progress) lineUntil(ctx context.Context, format string, args ...any) {
+	if p.sink != nil {
+		p.sink(fmt.Sprintf(format, args...))
+		return
+	}
 	if p.stalled {
 		return
 	}

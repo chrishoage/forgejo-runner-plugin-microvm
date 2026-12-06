@@ -135,7 +135,46 @@ type Profile struct {
 	// steps: nothing, the built-in value, or its image's command.
 	// Services always run their image's command.
 	ContainerCommand ContainerCommand
+	// Isolation says whether each job gets a VM of its own, the built-in
+	// value, or every job on the profile runs in one shared VM.
+	Isolation Isolation
+	// WorkdirParent is the runner's container.workdir_parent, over which
+	// each job of a shared profile sees a private workspace: an absolute
+	// guest path, cleaned, DefaultWorkdirParent unless the file sets it.
+	// Empty on a profile whose isolation is job, where it means nothing.
+	WorkdirParent string
 }
+
+// Shared reports whether p is a shared profile: every job on it runs in
+// the one shared VM of the profile.
+func (p Profile) Shared() bool { return p.Isolation == IsolationNone }
+
+// Isolation is a profile's isolation: what keeps its jobs apart. Its zero
+// value is the built-in value, job.
+type Isolation int
+
+const (
+	// IsolationJob gives each job a VM of its own.
+	IsolationJob Isolation = iota
+	// IsolationNone runs every job on the profile in one shared VM, owned
+	// by the plugin, with no security boundary between them.
+	IsolationNone
+)
+
+// isolations are isolation's values, by the Isolation each names.
+var isolations = []string{IsolationJob: "job", IsolationNone: "none"}
+
+// String is i as the config file writes it.
+func (i Isolation) String() string {
+	if i < 0 || int(i) >= len(isolations) {
+		return fmt.Sprintf("Isolation(%d)", int(i))
+	}
+	return isolations[i]
+}
+
+// DefaultWorkdirParent is a shared profile's workdir_parent when the file
+// sets none: the runner's own container.workdir_parent default.
+const DefaultWorkdirParent = "/workspace"
 
 // ContainerCommand is a profile's container_command: whether the job's
 // container's VM runs its image's command, as a service's VM does. Its zero
@@ -577,6 +616,11 @@ func (d *decoder) profile(name string, m *yaml.Node, prof *Profile, memLine *int
 	// line of the last of the two lists, where the limit's error goes.
 	var scratch, targets []guestPath
 	count, listLine, listKey := 0, 0, ""
+	// workdir is workdir_parent as the file sets it, nil when it doesn't
+	// or its value is invalid, and workdirLine its line, 0 when the file
+	// doesn't set it.
+	var workdir *guestPath
+	workdirLine := 0
 	for _, kp := range d.pairs(m, scope, false, nil) {
 		switch kp.key.Value {
 		case "cpus":
@@ -612,12 +656,33 @@ func (d *decoder) profile(name string, m *yaml.Node, prof *Profile, memLine *int
 			} else {
 				ok = false
 			}
+		case "isolation":
+			var v string
+			if d.oneOf(kp, scope, isolations, &v) {
+				prof.Isolation = Isolation(slices.Index(isolations, v))
+			} else {
+				ok = false
+			}
+		case "workdir_parent":
+			workdirLine = kp.key.Line
+			v, valid := d.str(kp, scope)
+			if valid {
+				clean, problem := targetPath(v)
+				if problem != "" {
+					d.errorf(kp.key.Line, scope, kp.key.Value, "%q %s", v, problem)
+					valid = false
+				} else {
+					workdir = &guestPath{key: kp.key.Value, raw: v, clean: clean, line: kp.key.Line}
+				}
+			}
+			ok = ok && valid
 		default:
 			d.errorf(kp.key.Line, scope, kp.key.Value, "unknown key")
 			ok = false
 		}
 	}
-	return d.checkTargets(scope, scratch, targets, count, d.arch, listKey, listLine) && ok
+	ok = d.checkTargets(scope, scratch, targets, count, d.arch, listKey, listLine) && ok
+	return d.checkShared(scope, prof, workdir, workdirLine, scratch, targets) && ok
 }
 
 // apiDirs are the guest directories the agent's own mounts hold, under

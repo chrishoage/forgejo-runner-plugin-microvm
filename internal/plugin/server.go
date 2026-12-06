@@ -140,6 +140,12 @@ type Server struct {
 	// BackendPlugin service until Drain, then NOT_SERVING.
 	health *health.Server
 
+	// shared are the shared VMs that take jobs, by their profile's name:
+	// guarded by mu. sharedVMs counts the shared VMs' owners still running,
+	// which Close waits for.
+	shared    map[string]*sharedVM
+	sharedVMs sync.WaitGroup
+
 	// removals counts the removals in progress of jobs Remove or the
 	// backstop took out of the table, which Close waits for: gRPC's Stop
 	// doesn't wait for a Remove still tearing its job down.
@@ -208,6 +214,12 @@ type job struct {
 	// never changes it (CFG-7).
 	profileName string
 	profile     config.Profile
+	// label is the label argument the job was created with, which
+	// messages quote.
+	label string
+	// actPath and tempDir are the act path and temp directory Create
+	// returned: the fixed ones, or a job of its own's on a shared profile.
+	actPath, tempDir string
 	// backstop removes the job at its environment timeout plus the
 	// backstop delay, if the runner has not (PROTO-14); nil when the
 	// runner sent no timeout. It is set before the job enters the table.
@@ -251,6 +263,22 @@ type job struct {
 	// mu, and gone is cancelled without it.
 	gone    context.Context
 	watched chan struct{}
+	// vm is the shared VM a job on a shared profile uses, from its Start's
+	// attach until it detaches, at a failed Start or at Remove; agent is
+	// then the VM's agent, and gone the VM's. begun is set from the moment
+	// BeginJob is sent, which may begin the job in the VM even when its
+	// reply is lost, until the job is ended there (EndJob).
+	vm    *sharedVM
+	begun bool
+}
+
+// agentJob is the job id j's agent calls name: its own in a shared VM,
+// none in a VM of its own.
+func (j *job) agentJob() string {
+	if j.vm != nil {
+		return j.id
+	}
+	return ""
 }
 
 // NewServer returns a server with an empty job table. cfg.Dirs.Runtime must
@@ -281,7 +309,7 @@ func NewServer(log *slog.Logger, cfg Config) (*Server, error) {
 	drainCtx, startDrain := context.WithCancelCause(context.Background())
 	return &Server{
 		log: log, cfg: cfg, runtime: rt, jobs: map[string]*job{}, profiles: cfg.Profiles,
-		drained: make(chan struct{}), health: hs, newID: newID,
+		drained: make(chan struct{}), health: hs, newID: newID, shared: map[string]*sharedVM{},
 		admission: admission.New(cfg.MaxMemoryMiB), drainCtx: drainCtx, startDrain: startDrain,
 		statDisk: os.Stat, statting: map[string]struct{}{},
 	}, nil
@@ -390,6 +418,9 @@ func (s *Server) Close(ctx context.Context) error {
 	// Close did may still be removing it: the plugin stops only once it
 	// has, so its flush is not cut short.
 	s.removals.Wait()
+	// Every shared VM stops, flushed, once its last job is removed, and one
+	// that died is torn down by its owner: wait for both.
+	s.sharedVMs.Wait()
 	s.closeOnce.Do(func() { errs = append(errs, s.runtime.Close()) })
 	return errors.Join(errs...)
 }
@@ -431,6 +462,14 @@ func (s *Server) Create(ctx context.Context, req *pluginv1alpha.CreateRequest) (
 		return nil, status.Error(codes.InvalidArgument, "no image: neither the label nor the job's container: names one")
 	}
 	hostname := dnsName(req.GetName())
+	if prof.Shared() {
+		if err := sharedRefusal(req.GetLabelArg(), l.profile, l.image, req.GetImage(), len(req.GetServices())); err != nil {
+			return nil, err
+		}
+		// Every job in the shared VM has the VM's hostname (GST-12's
+		// exception): one address, one /etc/hosts.
+		hostname = dnsName(l.profile)
+	}
 	services, err := jobServices(req.GetName(), hostname, req.GetServices())
 	if err != nil {
 		return nil, err
@@ -443,7 +482,7 @@ func (s *Server) Create(ctx context.Context, req *pluginv1alpha.CreateRequest) (
 	// A missing or zero timeout sets no backstop.
 	timeout := req.GetEnvironmentTimeout().AsDuration()
 	// The backstop outlives Create, and its removal is never cancelled.
-	j, err := s.add(context.WithoutCancel(ctx), image, hostname, services, l.profile, prof, timeout)
+	j, err := s.add(context.WithoutCancel(ctx), image, hostname, services, req.GetLabelArg(), l.profile, prof, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -452,13 +491,14 @@ func (s *Server) Create(ctx context.Context, req *pluginv1alpha.CreateRequest) (
 		"services", servicesAttr(services), "profile", j.profileName,
 		"environment_timeout", timeout,
 		"cpus", j.profile.CPUs, "memory_mib", j.profile.MemoryMiB, "scratch_gib", j.profile.ScratchGiB,
-		"scratch_paths", j.profile.ScratchPaths, "mounts", mountsAttr(j.profile.Mounts), "disks", disksAttr(j.profile.Disks), "force_pull", j.profile.ForcePull, "container_command", j.profile.ContainerCommand.String())
+		"scratch_paths", j.profile.ScratchPaths, "mounts", mountsAttr(j.profile.Mounts), "disks", disksAttr(j.profile.Disks), "force_pull", j.profile.ForcePull, "container_command", j.profile.ContainerCommand.String(),
+		"isolation", j.profile.Isolation.String(), "workdir_parent", j.profile.WorkdirParent, "act_path", j.actPath, "temp_dir", j.tempDir)
 	return &pluginv1alpha.CreateResponse{
 		EnvironmentId:       j.id,
 		RootPath:            rootPath,
-		ActPath:             actPath,
+		ActPath:             j.actPath,
 		ToolCachePath:       toolCachePath,
-		TempPath:            tempPath,
+		TempPath:            j.tempDir,
 		DefaultPathVariable: proto.String(defaultPath),
 		Os:                  platformOS,
 		Arch:                s.cfg.Arch,
@@ -632,11 +672,19 @@ func (s *Server) lookupProfile(name, arg string) (config.Profile, error) {
 // timeout above 0, its backstop, which removes it with ctx. During a drain
 // it fails with Unavailable, so no job enters the table once the drain has
 // begun.
-func (s *Server) add(ctx context.Context, image, hostname string, services []service, name string, prof config.Profile, timeout time.Duration) (*job, error) {
+func (s *Server) add(ctx context.Context, image, hostname string, services []service, label, name string, prof config.Profile, timeout time.Duration) (*job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.draining {
 		return nil, errShuttingDown
+	}
+	// Checked again here, where it can't change before the job is in the
+	// table: a VM booted since Create's own check could only make it
+	// stricter, and Start checks once more as it attaches.
+	if prof.Shared() {
+		if err := s.sharedConflict(label, name, image, prof); err != nil {
+			return nil, err
+		}
 	}
 	for {
 		id, err := s.newID()
@@ -649,7 +697,12 @@ func (s *Server) add(ctx context.Context, image, hostname string, services []ser
 		jobCtx, cancel := context.WithCancel(context.Background())
 		j := &job{
 			id: id, image: image, created: time.Now(), hostname: hostname, services: services, profileName: name, profile: prof,
-			ctx: jobCtx, cancel: cancel, mu: newJobLock(),
+			label: label, actPath: actPath, tempDir: tempPath, ctx: jobCtx, cancel: cancel, mu: newJobLock(),
+		}
+		if prof.Shared() {
+			// The VM holds several jobs: each has an act path and a temp
+			// directory of its own.
+			j.actPath, j.tempDir = sharedActPath(id), sharedTempDir(id)
 		}
 		if timeout > 0 {
 			// It runs only once add has released s.mu.
@@ -874,7 +927,13 @@ func (s *Server) remove(ctx context.Context, j *job) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.removed = true
-	s.flush(ctx, j)
+	if j.vm != nil {
+		// Its VM is the shared VM's: the job's end there kills its
+		// processes and writes its writes through to the host.
+		s.endJob(ctx, j)
+	} else {
+		s.flush(ctx, j)
+	}
 	// The kill can't be left half done: it returns once the group is
 	// reaped, moments after SIGKILL. Only then is the guest's memory free;
 	// a kill that fails leaves the VM perhaps running, so the job keeps
@@ -883,12 +942,18 @@ func (s *Server) remove(ctx context.Context, j *job) error {
 	if reaped {
 		s.admission.Release(j.id)
 	}
+	// When j was its shared VM's last job, the VM stops, flushed, as any
+	// job's VM is at Remove; Remove returns once it has.
+	vmStopped := s.detach(j)
 	kept := s.keepJobLogs(ctx, j.id)
 	err = errors.Join(err,
 		s.cfg.Cache.Release(context.WithoutCancel(ctx), j.id),
 		removeTree(s.jobStateDir(j.id)),
 		removeTree(filepath.Join(s.cfg.Dirs.Runtime, j.id)),
 	)
+	if vmStopped != nil {
+		<-vmStopped
+	}
 	level := slog.LevelInfo
 	if err != nil {
 		// The job ends either way: a teardown that failed costs it
@@ -958,7 +1023,10 @@ func readWriteStorage(p config.Profile) bool {
 // process, so the job's next teardown kills it again. j.mu is held.
 func (s *Server) stop(ctx context.Context, j *job) (reaped bool, err error) {
 	if j.agent != nil {
-		err = j.agent.Close()
+		// A shared VM's agent is the VM's, which closes it at its stop.
+		if j.vm == nil {
+			err = j.agent.Close()
+		}
 		j.agent = nil
 	}
 	if j.proc != nil {
