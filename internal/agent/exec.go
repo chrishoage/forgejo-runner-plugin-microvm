@@ -85,9 +85,11 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 	}
 	defer done()
 
-	// Cancelled with the call, when the output can't be sent, or when the
-	// job ends.
-	ctx, cancel := context.WithCancel(stream.Context())
+	// Cancelled with the call, when the output can't be sent, when the
+	// job ends, or, its cause errStopping, when the agent stops because
+	// its own command exited.
+	ctx, cancelCause := context.WithCancelCause(stream.Context())
+	cancel := func() { cancelCause(context.Canceled) }
 	defer cancel()
 	if j != nil {
 		defer context.AfterFunc(j.ctx, cancel)()
@@ -144,6 +146,7 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 	case err != nil:
 		return err
 	}
+	running := s.execs.add(cancelCause)
 	stdout.closeWriter()
 	stderr.closeWriter()
 
@@ -182,8 +185,10 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 		}()
 	}
 	waitErr := cmd.Wait()
-	// The command has exited: everything it wrote is in the pipes, or
-	// already sent.
+	// The command has exited: the agent's stop no longer ends it, and this
+	// call reports its exit, however soon the agent stops (execCalls).
+	running()
+	// Everything it wrote is in the pipes, or already sent.
 	stdout.exited()
 	stderr.exited()
 	if s.execExited != nil {
@@ -196,6 +201,11 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 	if err != nil {
 		return err
 	}
+	if errors.Is(context.Cause(ctx), errStopping) && !cmd.ProcessState.Exited() {
+		// The agent killed it as it stopped: the step didn't end, the VM
+		// did.
+		return errStopping
+	}
 	var exit *exec.ExitError
 	if waitErr != nil && !errors.As(waitErr, &exit) {
 		return waitErr
@@ -205,6 +215,54 @@ func (s *server) exec(req execRequest, stream agentv1.AgentService_ExecServer) e
 		code = 128 + int32(ws.Signal()) //nolint:gosec // G115: a signal number is below 65
 	}
 	return stream.Send(&agentv1.ExecResponse{Event: &agentv1.ExecResponse_ExitCode{ExitCode: code}})
+}
+
+// execCalls are the Execs whose command runs. Once the agent's own command
+// has exited, the agent ends them as it stops (stop), and each fails with
+// errStopping rather than report the exit the kill caused; an Exec whose
+// command has already exited reports that exit before the agent stops
+// serving, so a step that makes the VM's command exit, by creating the
+// file it waits for, still gets its own result.
+type execCalls struct {
+	mu       sync.Mutex
+	stopping bool
+	next     uint64
+	running  map[uint64]context.CancelCauseFunc
+}
+
+// add counts in an Exec whose command has started, which cancel ends, and
+// returns the function that counts it out once its command has exited. An
+// Exec that starts once the agent is stopping is ended at once.
+func (c *execCalls) add(cancel context.CancelCauseFunc) (exited func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		cancel(errStopping)
+		return func() {}
+	}
+	if c.running == nil {
+		c.running = map[uint64]context.CancelCauseFunc{}
+	}
+	c.next++
+	id := c.next
+	c.running[id] = cancel
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.running, id)
+	}
+}
+
+// stop marks the agent stopping and ends every Exec whose command still
+// runs, with errStopping as its cause.
+func (c *execCalls) stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopping = true
+	for _, cancel := range c.running {
+		cancel(errStopping)
+	}
+	clear(c.running)
 }
 
 // command is a command the agent is about to start, an Exec's or the

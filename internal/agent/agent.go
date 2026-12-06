@@ -89,9 +89,11 @@ type guest struct {
 	stopGrace time.Duration
 	// flusher is the kernel's side of a flush; nil is the real one.
 	flusher flusher
-	// exitFlushGrace bounds the flush once the command has exited:
-	// exitFlushGrace, or a test's.
+	// exitFlushGrace bounds the flush, and the calls in flight, once the
+	// command has exited: exitFlushGrace, or a test's.
 	exitFlushGrace time.Duration
+	// execExited is the server's execExited: nil outside tests.
+	execExited func()
 }
 
 // prepareGuest is the VM's guest.prepare.
@@ -118,10 +120,11 @@ func prepareGuest(cfg *agentv1.BootConfig) ([]rwDisk, error) {
 // A VM without a service serves until the listener fails. A service's VM
 // serves without its service until StartService starts it, with no timer of
 // its own: the plugin kills a VM whose call never comes. Once the service
-// runs, run returns when it exits, having logged its status and flushed
-// the VM's read-write storage, if it has any, and let a Flush in flight
-// finish, for at most g.exitFlushGrace in all, with its exit code; from
-// the exit, it refuses the calls that would start work in the guest. If it
+// runs, run returns when it exits, having logged its status, ended the
+// Execs whose command still runs, flushed the VM's read-write storage, if
+// it has any, and let the calls in flight finish, for at most
+// g.exitFlushGrace in all, with its exit code; from the exit, it refuses
+// the calls that would start work in the guest. If it
 // can't start, run lets the calls in flight finish, so the failed
 // StartService's reply reaches the plugin, for at most g.stopGrace, then
 // returns 1. If the listener fails, run kills and reaps the service, if it
@@ -152,7 +155,7 @@ func run(log *slog.Logger, cfg *agentv1.BootConfig, g guest) int {
 		// The health checks end with the agent, whichever way it ends.
 		defer start.endChecks()
 	}
-	srv := &server{log: log, image: cfg.GetImage(), root: g.root, rwDisks: rwDisks, service: start, flusher: g.flusher}
+	srv := &server{log: log, image: cfg.GetImage(), root: g.root, rwDisks: rwDisks, service: start, flusher: g.flusher, execExited: g.execExited}
 	gs := newGRPCServer(srv)
 	served := make(chan error, 1)
 	go func() { served <- serveOn(gs, lis) }()
@@ -186,17 +189,19 @@ func run(log *slog.Logger, cfg *agentv1.BootConfig, g guest) int {
 		return listenerFailed(err)
 	case <-svc.done:
 		code := svc.exited(log)
+		deadline := time.Now().Add(g.exitFlushGrace)
+		// The Execs whose command still runs end, failing with
+		// errStopping; one whose command has exited reports its exit.
+		srv.execs.stop()
 		// Still serving, so a Flush of the plugin's own, from a Remove
 		// that comes meanwhile, flushes too rather than finding the
-		// agent gone and killing the VM mid-flush, and finishes before
-		// the stop; calls that would start work in the guest are refused
-		// (refused).
-		if left := srv.flushOnExit(cfg, g.exitFlushGrace); left > 0 {
-			if !stopWithin(gs, left) {
-				log.Warn("the Flush calls in flight did not finish; the agent exits without them")
-			}
-		} else {
-			gs.Stop()
+		// agent gone and killing the VM mid-flush; calls that would
+		// start work in the guest are refused (refused).
+		srv.flushOnExit(cfg, g.exitFlushGrace)
+		// The calls in flight finish, and their replies go out, before
+		// the stop: a stop at once would drop a reply not yet written.
+		if !stopWithin(gs, max(time.Until(deadline), 0)) {
+			log.Warn("the calls in flight did not finish; the agent exits without them")
 		}
 		if err := <-served; err != nil {
 			log.Error("serve", "err", err)
@@ -292,6 +297,9 @@ type server struct {
 	// execExited, when set, is called once Exec has told its output that
 	// the command exited: a test's view of it. Nil outside tests.
 	execExited func()
+	// execs are the Execs whose command runs, which the agent ends as it
+	// stops once its command has exited.
+	execs execCalls
 	// execStdout, when set, is called with the read end of the command's
 	// stdout pipe, before the command starts: a test's hold on the pipe's
 	// size. Nil outside tests.
@@ -321,8 +329,13 @@ func (s *server) refused(method string) error {
 	if servedOnceExited[method] || !s.service.commandExited() {
 		return nil
 	}
-	return status.Error(codes.Unavailable, "the VM's command exited; the agent is stopping")
+	return errStopping
 }
+
+// errStopping is the agent's answer, once its command has exited, to a
+// call that would start work in the guest, and to an Exec whose command
+// it ended as it stopped (execCalls).
+var errStopping = status.Error(codes.Unavailable, "the VM's command exited; the agent is stopping")
 
 func (s *server) refuseUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	if err := s.refused(info.FullMethod); err != nil {
