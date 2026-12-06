@@ -122,7 +122,8 @@ up:
     # default, a larger profile, big, which the microvm-big label names,
     # small, 256 MiB, which the microvm-small label names, for the services
     # workflow, and storage, with the fixtures above, which the
-    # microvm-storage label names; each key on a line of its own, so an
+    # microvm-storage label names, and shared, a shared profile, which the
+    # microvm-shared label names; each key on a line of its own, so an
     # edit for a reload is one sed. Its memory budget is big's memory, so
     # two big jobs run one after the other, and two of the others at once.
     sock='{{ plugin_dir }}/runtime/runner-microvm.sock'
@@ -146,6 +147,11 @@ up:
         echo "    cpus: 1"
         echo "    memory_mib: 256"
         echo "    scratch_gib: 2"
+        echo "  shared:"
+        echo "    cpus: 1"
+        echo "    memory_mib: 768"
+        echo "    scratch_gib: 2"
+        echo "    isolation: none"
         echo "  storage:"
         echo "    cpus: 1"
         echo "    memory_mib: 768"
