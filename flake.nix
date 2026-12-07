@@ -105,8 +105,6 @@
           # nix-update, for `just vendor-hash` (docs/development.md, The
           # Nix package).
           pkgs.nix-update
-          # gh, for `just bump`'s version PR (docs/development.md, Releasing).
-          pkgs.gh
           # git for the commit check, for act/runner's action clones in the
           # protocol test and its git http-backend, and for the harness's
           # push, so none relies on the host's git.
@@ -142,6 +140,15 @@
         # the harness and `just check-libs` read it; the plugin reads its
         # lib_dir key.
         RUNNER_MICROVM_LIBDIR = "${libdir}/lib64";
+
+        # gh, for `just bump`'s version PR (docs/development.md, Releasing),
+        # after the PATH the shell was entered with and not in `packages`,
+        # which come before it: a host's own gh, which may be a wrapper that
+        # carries its login, is the one that runs, and this one only where
+        # there is none.
+        shellHook = ''
+          PATH="$PATH:${pkgs.gh}/bin"
+        '';
       };
 
       checks.${system} = {
