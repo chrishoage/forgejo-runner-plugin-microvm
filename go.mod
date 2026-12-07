@@ -5,7 +5,7 @@ module github.com/chrishoage/forgejo-runner-plugin-microvm
 go 1.26.0
 
 require (
-	code.forgejo.org/forgejo/runner/v13 v13.2.2
+	code.forgejo.org/forgejo/runner/v13 v13.3.0
 	github.com/containerd/continuity v0.5.1-0.20261125163750-6b78547d0862
 	github.com/containers/gvisor-tap-vsock v0.9.1
 	github.com/ebitengine/purego v0.11.3
@@ -93,9 +93,10 @@ require (
 	go.etcd.io/bbolt v1.5.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
-	go.opentelemetry.io/otel v1.45.0 // indirect
-	go.opentelemetry.io/otel/metric v1.45.0 // indirect
-	go.opentelemetry.io/otel/trace v1.45.0 // indirect
+	go.opentelemetry.io/otel v1.47.0 // indirect
+	go.opentelemetry.io/otel/log v1.47.0 // indirect
+	go.opentelemetry.io/otel/metric v1.47.0 // indirect
+	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v4 v4.0.0-rc.3 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20231110203233-9a3e6036ecaa // indirect
