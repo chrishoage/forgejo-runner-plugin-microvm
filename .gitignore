@@ -9,3 +9,7 @@
 /internal/payload/runner-microvm-agent
 # The local harness's state (docs/development.md), deleted by `just e2e down`.
 /.e2e/
+# Claude Code's local state (worktrees, personal settings, supervisor notes);
+# only the skills link is shared.
+/.claude/*
+!/.claude/skills
