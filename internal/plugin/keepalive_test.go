@@ -26,7 +26,7 @@ import (
 // past that.
 const silence = 5 * time.Minute
 
-// The options of forgejo-runner v13.2.2's plugin client, act/plugin/client.go,
+// The options of forgejo-runner v13.3.0's plugin client, act/plugin/client.go,
 // mirrored because the client can't run in this process (its generated
 // protocol and ours register the same proto file). TestRunnerClientOptions
 // checks them against the runner module's source, so a runner update that
@@ -87,7 +87,7 @@ func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
 // runnerClient returns a client of lis dialed with the options of
-// forgejo-runner v13.2.2's plugin client, act/plugin/client.go: its keepalive
+// forgejo-runner v13.3.0's plugin client, act/plugin/client.go: its keepalive
 // parameters at their defaults, and 32 MiB messages.
 func runnerClient(t *testing.T, lis *pipeListener) pluginv1alpha.BackendPluginClient {
 	t.Helper()
