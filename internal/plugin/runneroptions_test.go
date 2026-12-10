@@ -105,7 +105,9 @@ func TestRunnerClientOptions(t *testing.T) {
 		}
 		return true
 	})
-	if want := []string{"WithTransportCredentials", "WithDefaultCallOptions", "WithKeepaliveParams", "WithContextDialer"}; !slices.Equal(withs, want) {
+	// The test adds grpc.WithContextDialer, to dial its in-memory listener:
+	// a transport, not one of the runner's options.
+	if want := []string{"WithTransportCredentials", "WithDefaultCallOptions", "WithKeepaliveParams"}; !slices.Equal(withs, want) {
 		t.Errorf("%s: dial's options are %v, the test mirrors %v", where, withs, want)
 	}
 	if want := []string{"MaxCallRecvMsgSize(cfg.maxMessageSize)", "MaxCallSendMsgSize(cfg.maxMessageSize)"}; !slices.Equal(calls, want) {
@@ -131,8 +133,11 @@ func TestRunnerClientOptions(t *testing.T) {
 	if len(params) != 3 {
 		t.Errorf("%s: dial's keepalive.ClientParameters has the fields %v, the test mirrors Time, Timeout and PermitWithoutStream", where, params)
 	}
-	if !strings.Contains(src.text(dial), `"passthrough:///"`) {
-		t.Errorf("%s: dial no longer dials a unix socket through the passthrough resolver, as the test does", where)
+	// dial hands its address, unix:// and the socket's path, to
+	// grpc.NewClient as given, so grpc-go's own unix resolver and dialer
+	// reach the plugin: no dialer of the runner's sits between them.
+	if !strings.Contains(src.text(dial), "grpc.NewClient(address, opts...)") {
+		t.Errorf("%s: dial no longer passes its address to grpc.NewClient as given", where)
 	}
 }
 
